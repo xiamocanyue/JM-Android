@@ -113,11 +113,12 @@ gradle assembleUniversalRelease -x :app:rustBuildArm64Release `
 
 ## 总量验证
 
-`jm/e2e/` 下共 **27 个 Playwright 用例，连续 4 次全绿**：
+`jm/e2e/` 下共 **65 个 Playwright 用例**（8 个 spec：`app-ui` 33 / `android-shell` 8 / `stats` 8 /
+`appearance` 5 / `search` 5 / `theme` 3 / `export` 2 / `stats-mobile` 1）：
 
 ```bash
 cd jm
-node ./node_modules/@playwright/test/cli.js test
+pnpm exec playwright test
 # 想看截图：先设 JM_SHOT_DIR 环境变量
 ```
 
