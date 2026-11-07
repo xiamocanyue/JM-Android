@@ -17,6 +17,9 @@
 | 5 | 收藏时可指定收藏夹、新增「已缓存」页面与封面角标、移除「本地收藏」 | [`docs/05-favorites-and-cache.md`](docs/05-favorites-and-cache.md) |
 | 6 | 新增签到页面：手动签到并显示增加的经验与金币、本月打卡日历、自动打卡开关 | [`docs/06-daily-checkin.md`](docs/06-daily-checkin.md) |
 | 7 | 修复从收藏夹返回掉回默认收藏夹、新增收藏夹批量整理（多选 / 全选全夹 / 批量移动 / 批量取消收藏） | [`docs/07-favorites-batch.md`](docs/07-favorites-batch.md) |
+| 8 | 真机专项：返回键不再一按退应用、沉浸式阅读 / 常亮 / 音量键翻页、状态栏与软键盘安全区、触摸与深色细节 | [`docs/08-android-device.md`](docs/08-android-device.md) |
+| 9 | 修复开机不能自动登录：登录请求加超时与域名扫描预算，超时/断网不再被当成凭据失效清会话 | [`docs/09-auto-login.md`](docs/09-auto-login.md) |
+| 10 | 阅读统计：阅读热力图（列=周、行=星期、五档深浅）、累计时长 / 连续天数 / 累计章节，纯本地记账 | [`docs/10-reading-stats.md`](docs/10-reading-stats.md) |
 
 > 面向使用者的更新说明（每个版本的新增 / 移除 / 修复 / 安装方式与校验值）见 [`CHANGELOG.md`](CHANGELOG.md)。
 

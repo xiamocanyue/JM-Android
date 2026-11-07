@@ -9,7 +9,9 @@ import {
   DEFAULT_READ_IMG_SCALE,
   DEFAULT_READ_MAX_CONCURRENCY,
   getContinuousReading,
+  getReadImmersive,
   getReadMaxConcurrency,
+  getReadVolumeKeys,
   getReadWheelMultiplier,
   getReadImageScale,
   MAX_READ_MAX_CONCURRENCY,
@@ -18,12 +20,15 @@ import {
   MIN_READ_MAX_CONCURRENCY,
   MIN_WHEEL_MULTIPLIER,
   MIN_READ_IMG_SCALE,
+  setReadImmersive,
   setReadMaxConcurrency,
+  setReadVolumeKeys,
   setReadWheelMultiplier,
   setReadImageScale,
   setContinuousReading,
   subscribeSettings,
 } from "../settings/userSettings";
+import { hasAndroidShell } from "../platform/shell";
 import {
   ACCENTS,
   getAccent,
@@ -127,6 +132,8 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   const [imageScale, setImageScale] = useState(() => getReadImageScale());
   const [readConcurrency, setReadConcurrency] = useState(() => getReadMaxConcurrency());
   const [continuousReading, setContinuousReadingState] = useState(() => getContinuousReading());
+  const [readImmersive, setReadImmersiveState] = useState(() => getReadImmersive());
+  const [readVolumeKeys, setReadVolumeKeysState] = useState(() => getReadVolumeKeys());
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
   const [activeTheme, setActiveTheme] = useState<ResolvedTheme>(() => getAppliedTheme());
   const [accent, setAccentState] = useState<AccentKey>(() => getAccent());
@@ -182,6 +189,8 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
       setImageScale(getReadImageScale());
       setReadConcurrency(getReadMaxConcurrency());
       setContinuousReadingState(getContinuousReading());
+      setReadImmersiveState(getReadImmersive());
+      setReadVolumeKeysState(getReadVolumeKeys());
     });
   }, []);
 
@@ -714,7 +723,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
               <HelpCircle className="h-4 w-4" />
             </button>
             {cacheTipOpen ? (
-              <div className="glass absolute left-1/2 top-9 z-10 w-[min(320px,90vw)] -translate-x-1/2 break-words rounded-xl p-2 text-xs text-zinc-700 md:left-auto md:right-0 md:w-64 md:translate-x-0">
+              <div className="glass absolute right-0 top-9 z-10 w-[min(320px,90vw)] break-words rounded-xl p-2 text-xs text-zinc-700 md:w-64">
                  点击「清除缓存」将删除全部阅读缓存。每次清理仅删除阅读缓存目录下的内容。
               </div>
             ) : null}
@@ -773,6 +782,54 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
           </div>
         ) : null}
       </div>
+
+      {/* Android only — both switches drive the native shell, so they are not
+          shown where that shell does not exist. */}
+      {hasAndroidShell() ? (
+        <div className="rounded-lg bg-white p-4">
+          <div className="mb-3 text-sm font-medium text-zinc-900">阅读体验（Android）</div>
+
+          <div className="space-y-3">
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-zinc-200 px-3 py-2">
+              <span className="min-w-0">
+                <span className="block text-sm font-medium text-zinc-900">沉浸式阅读</span>
+                <span className="block text-xs text-zinc-500">
+                  阅读时隐藏状态栏与导航栏；从屏幕边缘上滑可临时唤出
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                checked={readImmersive}
+                onChange={(event) => {
+                  const enabled = event.currentTarget.checked;
+                  setReadImmersiveState(enabled);
+                  setReadImmersive(enabled);
+                }}
+                className="h-4 w-4 flex-none accent-zinc-900"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-zinc-200 px-3 py-2">
+              <span className="min-w-0">
+                <span className="block text-sm font-medium text-zinc-900">音量键翻页</span>
+                <span className="block text-xs text-zinc-500">
+                  阅读时用音量键上一页 / 下一页（默认关闭）
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                checked={readVolumeKeys}
+                onChange={(event) => {
+                  const enabled = event.currentTarget.checked;
+                  setReadVolumeKeysState(enabled);
+                  setReadVolumeKeys(enabled);
+                }}
+                className="h-4 w-4 flex-none accent-zinc-900"
+              />
+            </label>
+          </div>
+        </div>
+      ) : null}
 
       <div className="hidden md:block rounded-lg bg-white p-4">
         <div className="mb-3 text-sm font-medium text-zinc-900">阅读滚动</div>
@@ -912,6 +969,11 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
             className="h-9 w-full rounded-pill border border-zinc-300 px-3.5 text-[13px]"
             placeholder="socks5://127.0.0.1:1080"
             value={socksProxy}
+            // A URL, not prose: keep Gboard from capitalising or "correcting" it.
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             onChange={(e) => setSocksProxy(e.currentTarget.value)}
           />
           <div className="flex items-center gap-2">

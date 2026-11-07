@@ -5,25 +5,40 @@ import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import android.view.KeyEvent
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
 
 /**
  * Native side of the shell bridge exposed to the web layer as `window.JMShell`.
  *
- * Two responsibilities:
+ * Four responsibilities:
  *
  * 1. Keep the status/navigation bar icons in sync with the in-app theme.
  *    `tauri-plugin-edge-to-edge` derives them from the *system* night mode once,
  *    at plugin load, and exposes no command to change it later.
  *
- * 2. Make "export to a directory of my choosing" work on Android. Anything
+ * 2. Handle the Android back gesture. Tauri's generated `TauriActivity` sets
+ *    `handleBackNavigation = false` and registers no callback of its own, and
+ *    since Android 15 predictive back is on by default — where the legacy
+ *    `onKeyDown(KEYCODE_BACK)` route is not taken at all — an unhandled back
+ *    press finishes the activity. Without the callback below, back drops the
+ *    user out of the app from any page, the reader included.
+ *
+ * 3. Immersive reading: hide the system bars while a chapter is open, keep the
+ *    screen awake, and optionally let the volume rocker turn pages.
+ *
+ * 4. Make "export to a directory of my choosing" work on Android. Anything
  *    outside the app's own folders is only writable through the Storage Access
  *    Framework, so the tree URI is captured with a system folder picker, its
  *    permission persisted, and files are streamed into it from a staged copy.
@@ -35,9 +50,37 @@ class MainActivity : TauriActivity() {
   private var webViewRef: WebView? = null
   private var pickDirLauncher: ActivityResultLauncher<Uri?>? = null
 
+  /** Set from JS while a page wants to answer the back gesture itself. */
+  @Volatile private var backInterception = false
+
+  /** Set from JS while the reader has claimed the volume rocker. */
+  @Volatile private var volumeKeyPaging = false
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+
+    onBackPressedDispatcher.addCallback(
+      this,
+      object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+          val view = webViewRef
+          if (view == null) {
+            finish()
+            return
+          }
+          if (!backInterception) {
+            goBackOrFinish(view)
+            return
+          }
+          // Let the page decide first: it may be closing a menu or a sheet, in
+          // which case the WebView history must not move.
+          view.evaluateJavascript(CONSUME_BACK_JS) { result ->
+            if (result != "true") goBackOrFinish(view)
+          }
+        }
+      },
+    )
 
     pickDirLauncher =
       registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -55,6 +98,32 @@ class MainActivity : TauriActivity() {
         val arg = if (uri != null) "\"$uri\"" else "null"
         notifyJs("window.__jmShellOnDirPicked && window.__jmShellOnDirPicked($arg);")
       }
+  }
+
+  private fun goBackOrFinish(view: WebView) {
+    if (view.canGoBack()) view.goBack() else finish()
+  }
+
+  /** Volume rocker as a page turn, while the reader has claimed it. */
+  override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+    if (
+      volumeKeyPaging &&
+        (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+    ) {
+      val view = webViewRef
+      if (view != null) {
+        // Ignore auto-repeat: holding the key should not fly through a chapter.
+        // (Android's KeyEvent has repeatCount, not a `repeat` flag.)
+        if ((event?.repeatCount ?: 0) > 0) return true
+        // Up = previous page, down = next page, as in every other reader.
+        val delta = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) -1 else 1
+        view.post {
+          view.evaluateJavascript("window.__jmVolumeKey && window.__jmVolumeKey($delta)", null)
+        }
+        return true
+      }
+    }
+    return super.onKeyDown(keyCode, event)
   }
 
   override fun onWebViewCreate(webView: WebView) {
@@ -87,6 +156,56 @@ class MainActivity : TauriActivity() {
         controller.isAppearanceLightStatusBars = !dark
         controller.isAppearanceLightNavigationBars = !dark
       }
+    }
+
+    // ---- Reading experience ---------------------------------------------
+
+    /**
+     * Hides both system bars for a full-bleed reader. The transient-bars
+     * behaviour keeps them reachable with an edge swipe, and the edge-to-edge
+     * plugin reports zero insets while they are hidden, so the safe-area
+     * padding collapses with them.
+     */
+    @JavascriptInterface
+    fun setImmersive(enabled: Boolean) {
+      runOnUiThread {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (enabled) {
+          controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+          controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+      }
+    }
+
+    /** Without this Android dims the panel in the middle of a page. */
+    @JavascriptInterface
+    fun setKeepScreenOn(enabled: Boolean) {
+      runOnUiThread {
+        if (enabled) {
+          window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+          window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+      }
+    }
+
+    /** Claim (or hand back) the volume rocker for page turns. */
+    @JavascriptInterface
+    fun setVolumeKeyPaging(enabled: Boolean) {
+      volumeKeyPaging = enabled
+    }
+
+    /**
+     * Told by `registerBackHandler` whether any page currently wants to answer
+     * the back gesture. While nothing is registered the native side is the only
+     * decider, which keeps the common case free of a JS round trip.
+     */
+    @JavascriptInterface
+    fun setBackInterception(enabled: Boolean) {
+      backInterception = enabled
     }
 
     // ---- Export destination ---------------------------------------------
@@ -212,5 +331,9 @@ class MainActivity : TauriActivity() {
     private const val TAG = "jm-shell"
     private const val PREFS_NAME = "jm_shell_prefs"
     private const val PREF_TREE_URI = "export_tree_uri"
+
+    /** Answers the back gesture; see `src/platform/shell.ts`. */
+    private const val CONSUME_BACK_JS =
+      "(function(){try{return !!(window.__jmConsumeBack&&window.__jmConsumeBack())}catch(e){return false}})()"
   }
 }

@@ -45,10 +45,22 @@
   --jm-glass-shadow-alpha: 0.16;
   --jm-glass-blur: 18px;
 
+  /* On Android these are overwritten inline by tauri-plugin-edge-to-edge with
+     the real insets; `env()` only resolves in a browser. The left/right pair
+     matters in landscape on a notched panel. */
   --safe-area-inset-top: env(safe-area-inset-top, 0px);
   --safe-area-inset-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-inset-left: env(safe-area-inset-left, 0px);
+  --safe-area-inset-right: env(safe-area-inset-right, 0px);
   --safe-area-top: var(--safe-area-inset-top);
   --safe-area-bottom: var(--safe-area-inset-bottom);
+  --safe-area-left: var(--safe-area-inset-left);
+  --safe-area-right: var(--safe-area-inset-right);
+
+  /* Soft-keyboard height, kept up to date by src/platform/shell.ts from the
+     plugin's `safeAreaChanged` event. Android draws the IME over the WebView
+     instead of resizing it, so the layout makes room itself. */
+  --jm-keyboard-height: 0px;
 }
 
 .dark {
@@ -198,6 +210,64 @@ body,
     -webkit-tap-highlight-color: transparent;
   }
 
+  /* ======================================================================
+   * Touch behaviour
+   * ----------------------------------------------------------------------
+   * Four phone-only affordances, applied globally because the app's tap
+   * targets are almost all `<button>`s.
+   * ==================================================================== */
+
+  /* Chromium drops double-tap-to-zoom only for elements that opt into
+     `manipulation`; without it two quick taps on a card zoom the whole page
+     and leave it shifted. Pinch-zoom (accessibility) is unaffected. */
+  button,
+  a,
+  [role="button"],
+  [role="tab"],
+  nav {
+    touch-action: manipulation;
+  }
+
+  /* Long-pressing the chrome on Android else pops up the text-selection
+     handles and the copy/share ActionMode, which swallows the tap and leaves a
+     blue selection hanging over a fixed bar. Prose the user may want to copy
+     opts back in with `.selectable`. */
+  button,
+  a,
+  [role="button"],
+  [role="tab"],
+  nav,
+  label {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  .selectable,
+  .selectable * {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+  }
+
+  /* There is no hover on a phone, so without this a tap gives no feedback at
+     all until the route changes. */
+  button:not(:disabled):active,
+  a:active,
+  [role="button"]:active,
+  [role="tab"]:active {
+    opacity: 0.72;
+  }
+
+  /* An inner scroll area that reaches its end must not hand the gesture to the
+     page behind it (Android also draws an overscroll glow that shows through
+     the translucent bars). */
+  .overflow-auto,
+  .overflow-y-auto,
+  .overflow-x-auto {
+    overscroll-behavior: contain;
+  }
+
   ::selection {
     background-color: rgb(var(--jm-accent) / 0.22);
     color: rgb(var(--jm-zinc-900));
@@ -242,6 +312,79 @@ body,
 
   .dark .bg-white\/95 {
     background-color: rgb(var(--jm-surface) / 0.95);
+  }
+
+  .dark .bg-white\/90 {
+    background-color: rgb(var(--jm-surface) / 0.9);
+  }
+
+  /* --- Semantic colours ---------------------------------------------------
+   * The neutral scale remaps itself, so a `bg-red-50` panel would stay a
+   * glaring light block on the near-black canvas, and the `-600/-700` text on
+   * top of a dark surface is unreadable. These panels are the app's error /
+   * success / warning notices; each keeps its hue, flipped to the dark end of
+   * its own scale. */
+  .dark .bg-red-50 {
+    background-color: rgb(69 10 10 / 0.6);
+  }
+
+  .dark .bg-red-100 {
+    background-color: rgb(127 29 29 / 0.45);
+  }
+
+  .dark .bg-amber-50 {
+    background-color: rgb(69 26 3 / 0.6);
+  }
+
+  .dark .bg-emerald-50 {
+    background-color: rgb(2 44 34 / 0.6);
+  }
+
+  .dark .bg-teal-50 {
+    background-color: rgb(4 47 46 / 0.6);
+  }
+
+  .dark .border-red-200 {
+    border-color: rgb(153 27 27 / 0.65);
+  }
+
+  .dark .border-amber-200 {
+    border-color: rgb(146 64 14 / 0.65);
+  }
+
+  .dark .border-emerald-200 {
+    border-color: rgb(6 95 70 / 0.65);
+  }
+
+  .dark .border-teal-200 {
+    border-color: rgb(17 94 89 / 0.65);
+  }
+
+  .dark .text-red-500,
+  .dark .text-red-600 {
+    color: rgb(248 113 113);
+  }
+
+  .dark .text-red-700 {
+    color: rgb(252 165 165);
+  }
+
+  .dark .text-amber-600,
+  .dark .text-amber-700,
+  .dark .text-amber-800 {
+    color: rgb(252 211 77);
+  }
+
+  .dark .text-emerald-600,
+  .dark .text-emerald-700,
+  .dark .text-emerald-800 {
+    color: rgb(110 231 183);
+  }
+
+  .dark .text-teal-600,
+  .dark .text-teal-700,
+  .dark .text-teal-800 {
+    color: rgb(94 234 212);
   }
 
   /* Hairlines stay hairlines instead of turning into dark rules. */
@@ -328,6 +471,10 @@ body,
     .glass-scrim {
       background-color: rgb(0 0 0 / 0.78);
     }
+
+    .jm-status-scrim {
+      background-color: rgb(var(--jm-zinc-100) / 0.98);
+    }
   }
 
   /* --- Accent tints used by navigation -------------------------------- */
@@ -338,22 +485,45 @@ body,
   }
 }
 
+/* The inset on its own silently replaces the page's own top padding (`p-4`
+   etc.) — this rule is emitted after the utilities, so it wins at equal
+   specificity — which leaves headings glued to the status bar. Put back the
+   padding the pages asked for, on top of the inset. */
 .safe-area-top {
-  padding-top: var(--safe-area-top);
+  padding-top: calc(var(--safe-area-top, 0px) + 1rem);
+}
+
+@media (min-width: 640px) {
+  .safe-area-top {
+    padding-top: calc(var(--safe-area-top, 0px) + 1.5rem); /* matches sm:p-6 */
+  }
 }
 
 .safe-area-bottom {
   padding-bottom: var(--safe-area-bottom, 0px);
 }
 
+/* Left/right insets: only non-zero in landscape on a notched panel. Applied to
+   #root below so every page's flow content clears the rounded corner, while
+   fixed-position chrome needs its own copy (it is positioned against the
+   viewport, not against a padded ancestor). */
+.safe-area-x {
+  padding-left: var(--safe-area-left, 0px);
+  padding-right: var(--safe-area-right, 0px);
+}
+
+/* The floating bottom bar is viewport-fixed, so it has to inset itself; it
+   floats above the page edge, so it also carries its own breathing room. */
+.mobile-bottom-nav {
+  left: var(--safe-area-left, 0px);
+  right: var(--safe-area-right, 0px);
+  bottom: calc(var(--safe-area-bottom, 0px) + 0.5rem);
+}
+
 /* The bottom bar floats above the page edge, so the reserved space has to
    account for the bar itself plus its inset and breathing room. */
 .home-mobile-safe-bottom {
   padding-bottom: calc(5.5rem + var(--safe-area-bottom, 0px));
-}
-
-.mobile-bottom-nav {
-  bottom: calc(var(--safe-area-bottom, 0px) + 0.5rem);
 }
 
 @keyframes jm-toast-in {
@@ -386,4 +556,132 @@ body,
   .home-mobile-safe-bottom {
     padding-bottom: 1.5rem;
   }
+}
+
+/* ==========================================================================
+ * Android shell
+ * --------------------------------------------------------------------------
+ * Everything below compensates for the fact that the app draws *under* the
+ * system UI: the status/navigation bars are transparent, the soft keyboard is
+ * drawn over the WebView instead of resizing it, and the front camera sits in
+ * the way in landscape. The values come from tauri-plugin-edge-to-edge (and
+ * from src/platform/shell.ts for the keyboard), and are all `0px` on desktop
+ * and in the browser, so the rules are inert there.
+ * ========================================================================== */
+
+/* Flow content clears the notch / rounded corner in landscape. Fixed chrome
+   cannot inherit this — it is positioned against the viewport — which is why
+   `.mobile-bottom-nav` and `.jm-status-scrim` inset themselves. */
+#root {
+  padding-left: var(--safe-area-left, 0px);
+  padding-right: var(--safe-area-right, 0px);
+}
+
+/* Without this, a scrolling page runs its text straight through the status bar
+   icons: the safe-area padding only pushes the *start* of the page down, it
+   does not stop the content from scrolling underneath the bar. Height is the
+   inset itself, so the strip is invisible (0px) on desktop and while the bars
+   are hidden by the immersive reader. */
+.jm-status-scrim {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--safe-area-top, 0px);
+  z-index: 20;
+  pointer-events: none;
+  background-color: rgb(var(--jm-zinc-100) / 0.9);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
+  transition: height 160ms ease;
+}
+
+/* Android does not resize the WebView for the IME. Giving the document the
+   keyboard's height back is what makes the bottom of a page (and the focused
+   field itself) scrollable clear of the keyboard at all. */
+html.jm-keyboard-open body {
+  padding-bottom: max(var(--jm-keyboard-height, 0px), var(--keyboard-height, 0px));
+}
+
+/* Fixed bottom sheets (the reader menu): the layout box stays put while the
+   sheet slides, so it has to clear the gesture bar and the keyboard itself.
+   `max()` rather than a sum because the navigation-bar inset is consumed by the
+   IME once the keyboard is up. */
+.jm-sheet-bottom {
+  bottom: max(
+    var(--safe-area-bottom, 0px),
+    var(--jm-keyboard-height, 0px),
+    var(--keyboard-height, 0px)
+  );
+}
+
+/* While the IME is up the floating bar sits behind it anyway; hiding it keeps
+   it from flashing through the keyboard animation (Chrome hides its own
+   toolbar for the same reason). */
+html.jm-keyboard-open .mobile-bottom-nav {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Bottom-anchored overlays (dialogs, sheets) have to clear the navigation bar
+   *and* the keyboard. Collapses to the plain `p-4` padding on desktop. */
+.jm-safe-bottom {
+  padding-bottom: calc(
+    1rem + var(--safe-area-bottom, 0px) +
+      max(var(--jm-keyboard-height, 0px), var(--keyboard-height, 0px))
+  );
+}
+
+/* A focused control under 16px makes Android WebView zoom the whole page in,
+   which then stays zoomed after the keyboard closes. The fields are deliberately
+   compact (13px) when the pointer is precise, so only lift them on the Android
+   shell — `html[data-shell="android"] input` out-specifies Tailwind's size
+   utility instead of fighting it with `!important`. */
+html[data-shell="android"] input,
+html[data-shell="android"] textarea,
+html[data-shell="android"] select {
+  font-size: 16px;
+}
+
+/* ---------------------------------------------------------------- heatmap */
+/* Reading heatmap cells. Five steps from "nothing read" to "long session".
+   The ramp is a single hue so the grid reads as one quantity; on dark it has to
+   lift off the near-black canvas, hence a different ramp rather than an alpha
+   tweak (alpha on #09090B turns muddy grey and loses the ordering). */
+.jm-heat-0 {
+  background-color: rgb(228 228 231); /* zinc-200: an empty day */
+}
+.jm-heat-1 {
+  background-color: rgb(191 219 254); /* blue-200 */
+}
+.jm-heat-2 {
+  background-color: rgb(147 197 253); /* blue-300 */
+}
+.jm-heat-3 {
+  background-color: rgb(96 165 250); /* blue-400 */
+}
+.jm-heat-4 {
+  background-color: rgb(37 99 235); /* blue-600 */
+}
+.jm-heat-future {
+  background-color: transparent;
+  box-shadow: inset 0 0 0 1px rgb(228 228 231);
+}
+.dark .jm-heat-0 {
+  background-color: rgb(39 39 42); /* zinc-800-ish: empty, still visible */
+}
+.dark .jm-heat-1 {
+  background-color: rgb(23 37 84); /* blue-950 */
+}
+.dark .jm-heat-2 {
+  background-color: rgb(30 64 175); /* blue-800 */
+}
+.dark .jm-heat-3 {
+  background-color: rgb(59 130 246); /* blue-500 */
+}
+.dark .jm-heat-4 {
+  background-color: rgb(147 197 253); /* blue-300: brightest = most */
+}
+.dark .jm-heat-future {
+  box-shadow: inset 0 0 0 1px rgb(39 39 42);
 }

@@ -995,4 +995,112 @@ test("没有保存密码时，登录态丢失仍要求手动登录", async ({ pa
     .toBe(0);
 });
 
+/**
+ * 冷启动自动登录赶上网络失败时，凭据必须留着。
+ *
+ * 真机上就是这样丢的登录态：`login` 要逐个试候选域名，首屏又赶在域名探测
+ * 完成之前，于是很容易在网络层失败；修复前这类失败和「密码错了」走同一条
+ * 分支，`clearSession()` 把会话连同凭据一起清掉，表现就是「开机要重新登录」。
+ */
+test("自动登录遇到网络失败时保留凭据，不把用户踢回登录页", async ({ page }) => {
+  await installTauriMock(page, {
+    hasSession: false,
+    loginShouldFail: true,
+    loginFailKind: "network",
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem("jm_save_password", "1");
+    localStorage.setItem("jm_auto_login", "1");
+    localStorage.setItem("jm_login_username", "e2e-user");
+    localStorage.setItem("jm_login_password_b64", btoa("e2e-pass"));
+  });
+
+  await page.goto("/#/login");
+
+  // 确实尝试过自动登录
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const calls = (window as any).__mockInvokeCalls as Array<{ cmd: string }>;
+        return calls.filter((x) => x.cmd === "login").length;
+      }),
+    )
+    .toBeGreaterThan(0);
+
+  // 网络类失败不该动凭据：自动登录开关、用户名、密码都还在
+  const kept = await page.evaluate(() => ({
+    auto: localStorage.getItem("jm_auto_login"),
+    save: localStorage.getItem("jm_save_password"),
+    username: localStorage.getItem("jm_login_username"),
+    password: localStorage.getItem("jm_login_password_b64"),
+  }));
+  expect(kept).toEqual({
+    auto: "1",
+    save: "1",
+    username: "e2e-user",
+    password: btoa("e2e-pass"),
+  });
+});
+
+/** 反过来：账号密码错才是真失效，凭据该清就清。 */
+test("自动登录因账号密码错误失败时才清掉登录态", async ({ page }) => {
+  await installTauriMock(page, {
+    hasSession: false,
+    loginShouldFail: true,
+    loginFailKind: "auth",
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem("jm_save_password", "1");
+    localStorage.setItem("jm_auto_login", "1");
+    localStorage.setItem("jm_login_username", "e2e-user");
+    localStorage.setItem("jm_login_password_b64", btoa("e2e-pass"));
+  });
+
+  await page.goto("/#/login");
+
+  // 停在登录页等用户手动处理
+  await expect(page.getByLabel("用户名")).toBeVisible();
+  // 会话被清掉（凭据本身仍保留，方便用户重试或改密码）
+  const session = await page.evaluate(() => localStorage.getItem("jm_session_v1"));
+  expect(session).toBeNull();
+});
+
+/** 域名被劫持/拦住时后端回的是 HTML 拦截页，也属于「换个域名再试」，不是密码错。 */
+test("自动登录遇到拦截页（非 JSON 响应）时同样保留凭据", async ({ page }) => {
+  await installTauriMock(page, {
+    hasSession: false,
+    loginShouldFail: true,
+    loginFailKind: "network",
+    loginFailMessage:
+      'invalid json response: status=200, err=expected value at line 1 column 1, body_preview="<html>blocked</html>"',
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem("jm_save_password", "1");
+    localStorage.setItem("jm_auto_login", "1");
+    localStorage.setItem("jm_login_username", "e2e-user");
+    localStorage.setItem("jm_login_password_b64", btoa("e2e-pass"));
+  });
+
+  await page.goto("/#/login");
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const calls = (window as any).__mockInvokeCalls as Array<{ cmd: string }>;
+        return calls.filter((x) => x.cmd === "login").length;
+      }),
+    )
+    .toBeGreaterThan(0);
+
+  const kept = await page.evaluate(() => ({
+    auto: localStorage.getItem("jm_auto_login"),
+    username: localStorage.getItem("jm_login_username"),
+    password: localStorage.getItem("jm_login_password_b64"),
+  }));
+  expect(kept).toEqual({
+    auto: "1",
+    username: "e2e-user",
+    password: btoa("e2e-pass"),
+  });
+});
+
 

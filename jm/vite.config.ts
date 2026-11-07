@@ -16,7 +16,12 @@ export default defineConfig(async () => ({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // `false` lets Node pick, and on this machine that lands on IPv6 only
+    // (`::1` answers while `127.0.0.1` refuses) — anything probing the IPv4
+    // loopback then dies with "error sending request for url
+    // (http://localhost:1420/)". `true` binds every interface so both
+    // loopback families answer.
+    host: host || true,
     hmr: host
       ? {
           protocol: "ws",

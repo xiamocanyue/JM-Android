@@ -10,7 +10,7 @@ import {
 } from "react-router-dom";
 
 import type { LoginResult, Session } from "./auth/session";
-import { clearSession, isAccountSession, loadSession, saveSession } from "./auth/session";
+import { clearSession, isAccountSession, isUsableSession, loadSession, saveSession } from "./auth/session";
 import Loading from "./components/Loading";
 import SideNav from "./components/SideNav";
 import StartupSplash from "./components/StartupSplash";
@@ -34,6 +34,7 @@ const CategoryRankPage = lazy(() => import("./pages/CategoryRankPage"));
 const HistoryPage = lazy(() => import("./pages/HistoryPage"));
 const SearchPage = lazy(() => import("./pages/SearchPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const StatsPage = lazy(() => import("./pages/StatsPage"));
 
 type HomeSub =
   | "home"
@@ -42,6 +43,7 @@ type HomeSub =
   | "daily"
   | "category_rank"
   | "history"
+  | "stats"
   | "search"
   | "settings";
 
@@ -94,6 +96,7 @@ function normalizeHomeSub(value?: string): HomeSub {
     case "daily":
     case "category_rank":
     case "history":
+    case "stats":
     case "search":
     case "settings":
     case "home":
@@ -115,6 +118,8 @@ function homeTitle(sub: HomeSub) {
       return "分类与排行";
     case "history":
       return "浏览记录";
+    case "stats":
+      return "阅读统计";
     case "search":
       return "搜索";
     case "settings":
@@ -126,7 +131,44 @@ function homeTitle(sub: HomeSub) {
 
 // 静默补登的上限：避免接口持续报失效时无限重登刷屏
 const MAX_SILENT_LOGIN = 3;
-const SILENT_LOGIN_TIMEOUT_MS = 10_000;
+/**
+ * 单次自动登录的等待上限。
+ *
+ * 这里必须比原生侧更宽：`login` 会按 `api_base_candidates()` 逐个试域名，
+ * 每个域名都可能等到连接超时（原生侧整体预算 20 秒，见 lib.rs）。以前只等
+ * 10 秒，超时又被当成「账号失效」清掉凭据，表现就是「开机进不去、要手动登」。
+ */
+const SILENT_LOGIN_TIMEOUT_MS = 25_000;
+
+/** 超时文案：用来把它和「账号密码错误」区分开。 */
+const SILENT_LOGIN_TIMEOUT_MESSAGE = "自动登录超时，请手动登录";
+
+/**
+ * 网络/服务端层面的失败：不代表凭据失效，保留凭据下次再试。
+ *
+ * 原生侧 `login` 的错误串都在这张表里：`request failed: …`（连接/DNS/超时）、
+ * `http status 5xx`（服务端）、`body indicates invalid domain`（试到了假域名）、
+ * `invalid json response`（被劫持/返回了 HTML 拦截页）。只有后端明确回了
+ * `code != 200` 的账号密码错误才落到「真失效」那一支。
+ */
+function isTransientLoginError(message: string): boolean {
+  const m = message.toLowerCase();
+  return (
+    message.includes("超时") ||
+    m.includes("timeout") ||
+    m.includes("timed out") ||
+    m.includes("request failed") ||
+    m.includes("connect") ||
+    m.includes("http status") ||
+    m.includes("network") ||
+    m.includes("dns") ||
+    m.includes("offline") ||
+    m.includes("failed to fetch") ||
+    m.includes("invalid domain") ||
+    m.includes("invalid json response") ||
+    m.includes("failed reading response body")
+  );
+}
 
 function withTimeout<T>(task: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -146,6 +188,20 @@ function withTimeout<T>(task: Promise<T>, timeoutMs: number, message: string): P
 
 function autoSignEnabled(): boolean {
   return readStorage("jm_auto_sign") === "1";
+}
+
+/**
+ * Android draws the WebView under a transparent status bar, and the safe-area
+ * padding on each page only pushes the *start* of the page down — scrolling
+ * still runs the content through the bar icons. This strip is the missing
+ * backdrop. Its height is the top inset itself, so it is 0px on desktop, and it
+ * collapses on its own while the immersive reader hides the bars. The reader is
+ * excluded because it is deliberately full-bleed.
+ */
+function StatusBarScrim() {
+  const location = useLocation();
+  if (location.pathname.startsWith("/reading/")) return null;
+  return <div className="jm-status-scrim" aria-hidden="true" />;
 }
 
 function RequireSession(props: { session: Session | null; children: React.ReactElement }) {
@@ -265,6 +321,7 @@ function HomeLayout(props: {
                   path="history"
                   element={<HistoryRoute session={props.session} onAuthExpired={props.onAuthExpired} />}
                 />
+                <Route path="stats" element={<StatsPage />} />
                 <Route
                   path="search"
                   element={<SearchRoute session={props.session} onAuthExpired={props.onAuthExpired} />}
@@ -588,7 +645,7 @@ function AppRoutes() {
         const result = await withTimeout(
           invoke<LoginResult>("login", { username, password }),
           SILENT_LOGIN_TIMEOUT_MS,
-          "自动登录超时，请手动登录",
+          SILENT_LOGIN_TIMEOUT_MESSAGE,
         );
         const nextSession: Session = { ...result, savedAt: Date.now() };
         silentLoginCountRef.current = 0;
@@ -598,8 +655,17 @@ function AppRoutes() {
         return true;
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
+        // 超时/断网 ≠ 账号失效。以前这里一律 clearSession，于是冷启动赶上
+        // 域名探测慢、或刚好没网，就会被当成「登录态失效」，把凭据一起清掉，
+        // 表现就是「开机进不去、要手动登」。这类失败只提示，保留凭据下次再试。
+        if (isTransientLoginError(msg)) {
+          silentLoginCountRef.current = Math.max(0, silentLoginCountRef.current - 1);
+          showToast({ ok: false, text: `自动登录未完成：${msg}` });
+          // 手里已有的会话（哪怕是旧的）继续留着，别把用户踢回登录页。
+          return isUsableSession(session);
+        }
         showToast({ ok: false, text: `自动登录失败：${msg}` });
-        // 补登也失败才真正退回登录页；不再把「自动登录」关掉，
+        // 账号/密码这类真失效才真正退回登录页；不再把「自动登录」关掉，
         // 否则下次启动就再也不会自动登录了。
         clearSession();
         clearBackendSession();
@@ -639,6 +705,10 @@ function AppRoutes() {
       setStartupCheckDone(true);
       return;
     }
+    // 注意：这里必须等补登出结果再放行（游客态也一样）。曾经试过「先放人进
+    // 书架、后台再补登」，但首页会拿着游客会话先发一轮请求，数据是空的；
+    // e2e「启动时自动登录」那条用例就是钉这个行为的。慢的原因在超时判定，
+    // 已经在 silentReLogin 里修掉。
     void silentReLogin().finally(() => setStartupCheckDone(true));
   }, [session, silentReLogin]);
 
@@ -742,6 +812,7 @@ export default function App() {
   return (
     <HashRouter>
       <ToastProvider>
+        <StatusBarScrim />
         <AppRoutes />
       </ToastProvider>
     </HashRouter>

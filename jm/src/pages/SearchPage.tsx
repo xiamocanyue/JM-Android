@@ -582,6 +582,10 @@ export default function SearchPage(props: {
             <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
             <input
               ref={queryInputRef}
+              // Ask the IME for a "search" action key instead of a plain
+              // return. Kept as `type="text"`: `type="search"` would change the
+              // field's ARIA role (searchbox) for no extra phone benefit.
+              enterKeyHint="search"
               className="h-9 w-full rounded-pill border border-zinc-300 pl-10 pr-3.5 text-[13px]"
               placeholder={adapter.placeholder}
               value={queryInput}
@@ -658,7 +662,7 @@ export default function SearchPage(props: {
                             </button>
                             <button
                               type="button"
-                              className="mr-1 flex h-5 w-5 flex-none items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                              className="mr-1 -my-1 flex h-7 w-7 flex-none items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
                               aria-label={`删除搜索记录 ${h}`}
                               onClick={() => {
                                 setHistory((prev) => {
@@ -852,7 +856,7 @@ export default function SearchPage(props: {
                       >
                         {title}
                       </button>
-                      <div className="mt-1 text-xs text-zinc-600">
+                      <div className="mt-1 truncate text-xs text-zinc-600">
                         {author ? `${author} · ` : ""}
                         {category ? `${category} · ` : ""}
                         {adapter.idLabel}：{aid || "—"}

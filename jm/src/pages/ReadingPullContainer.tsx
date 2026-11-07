@@ -40,7 +40,7 @@ export default function ReadingPullContainer(props: {
   className?: string;
   children: ReactNode;
 }) {
-  const [touchAction, setTouchAction] = useState<"auto" | "pan-y">("pan-y");
+  const [touchAction, setTouchAction] = useState<"auto" | "pan-y" | "manipulation">("pan-y");
   const [pullDistance, setPullDistance] = useState(0);
   const [pulling, setPulling] = useState(false);
   const [pullUpDistance, setPullUpDistance] = useState(0);
@@ -59,7 +59,10 @@ export default function ReadingPullContainer(props: {
     const updateTouchAction = () => {
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
-        setTouchAction(isAtTop() || isAtBottom() ? "auto" : "pan-y");
+        // `manipulation` (not `auto`) at the ends of the scroll: the reader
+        // toggles its menu on a tap, and two quick taps in a row were being
+        // taken as a double-tap zoom, blowing the page up mid-chapter.
+        setTouchAction(isAtTop() || isAtBottom() ? "manipulation" : "pan-y");
       });
     };
     updateTouchAction();
@@ -147,7 +150,9 @@ export default function ReadingPullContainer(props: {
         const next = Math.min(160, delta);
         lastDeltaRef.current = next;
         setPullDistance(next);
-        if (event.cancelable) event.preventDefault();
+        // 8px of slack: cancelling the gesture on the very first pixel left the
+        // same finger-stroke unable to scroll back the other way.
+        if (next >= 8 && event.cancelable) event.preventDefault();
         return;
       }
 
@@ -256,8 +261,12 @@ export default function ReadingPullContainer(props: {
         props.onRootClick?.(e);
       }}
     >
-      {pulling || refreshing || pullDistance > 0 ? (
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-30 flex justify-center">
+      {/* A mere touch at the top used to flash this bubble; only a real pull
+          (`pullDistance > 0`) should show it. */}
+      {refreshing || pullDistance > 0 ? (
+        <div
+          className="pointer-events-none absolute inset-x-0 top-[var(--safe-area-top,0px)] z-30 flex justify-center"
+        >
           <div
             className="inline-flex items-center gap-2 rounded-full bg-emerald-700/80 px-6 py-4 text-base text-white shadow-md backdrop-blur-md"
             style={{
@@ -270,7 +279,7 @@ export default function ReadingPullContainer(props: {
               ? "正在刷新..."
               : pullDistance >= PULL_THRESHOLD
                 ? "松开刷新"
-                : "下拉刷新完成"}
+                : "下拉刷新"}
           </div>
         </div>
       ) : null}
@@ -278,7 +287,7 @@ export default function ReadingPullContainer(props: {
       {props.children}
 
       {props.canPullUp && (pullingUp || pullUpDistance > 0) ? (
-        <div className="pointer-events-none fixed inset-x-0 bottom-0 z-[999] flex justify-center">
+        <div className="pointer-events-none fixed inset-x-0 bottom-[var(--safe-area-bottom,0px)] z-50 flex justify-center">
           <div
             className="inline-flex items-center gap-2 rounded-full bg-emerald-700/80 px-6 py-4 text-base text-white shadow-md backdrop-blur-md"
             style={{

@@ -778,7 +778,14 @@ fn stored_session_cookies() -> HashMap<String, String> {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder()
+        // A request without a deadline is the reason a cold start could sit on
+        // "正在自动登录": `login` walks every candidate domain in turn, and a
+        // dead domain used to hang until the OS gave up on the TCP connect,
+        // long after the frontend's own wait had expired. Failing fast keeps
+        // the whole sweep inside that window.
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12));
     if let Some(p) = current_socks_proxy() {
         if !p.trim().is_empty() {
             builder = builder
@@ -2523,7 +2530,16 @@ async fn login(username: String, password: String) -> Result<LoginResult, String
     let candidates = api_base_candidates();
     let mut last_err = None;
 
+    // Overall budget for the domain sweep. Each attempt now fails fast, but with
+    // several dead domains the sum could still outlast the caller's patience;
+    // this keeps `login` inside the window the UI waits on.
+    let deadline = Instant::now() + Duration::from_secs(20);
+
     for (pos, (idx, base)) in candidates.iter().enumerate() {
+        if Instant::now() >= deadline {
+            logl!("[tauri][login] sweep budget exhausted after {} candidate(s)", pos);
+            break;
+        }
         let url = format!("{}/login", base.trim_end_matches('/'));
 
         let resp = match client
@@ -2590,12 +2606,25 @@ async fn login(username: String, password: String) -> Result<LoginResult, String
             continue;
         }
 
-        let body: ApiLoginResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
-            format!(
-                "invalid json response: status={status}, err={e}, body_preview={:?}",
-                body_preview
-            )
-        })?;
+        let body: ApiLoginResponse = match serde_json::from_slice(&body_bytes) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                // A captive portal / block page answers 200 with HTML, so "not
+                // JSON" means the base is wrong, not the password. Try the next
+                // candidate instead of failing the whole login (which used to
+                // wipe the saved credentials on the frontend).
+                let msg = format!(
+                    "invalid json response: status={status}, err={e}, body_preview={:?}",
+                    body_preview
+                );
+                last_err = Some(msg.clone());
+                if pos + 1 < candidates.len() {
+                    logl!("[tauri][login] retry base={} err=invalid json", base);
+                    continue;
+                }
+                return Err(msg);
+            }
+        };
 
         if body.code != 200 {
             let msg = if !body.error_msg.is_empty() {

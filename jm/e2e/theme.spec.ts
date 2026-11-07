@@ -140,6 +140,34 @@ test("dark theme leaves no light surfaces on list pages", async ({ page }) => {
   expect(await lightSurfaces(page)).toEqual([]);
   await shot(page, "settings-dark-full");
 
+  // Reading stats: seed one day so the heatmap (not just the empty state) is on
+  // screen. Its cells are 12px, below the 40×20 probe size, so only the cards
+  // and legend are measured — which is what we want here.
+  await page.evaluate(() => {
+    const now = new Date();
+    const key = [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, "0"),
+      String(now.getDate()).padStart(2, "0"),
+    ].join("-");
+    localStorage.setItem(
+      "jm_read_stats_v1",
+      JSON.stringify({
+        [key]: {
+          ms: 1_800_000,
+          chapters: 3,
+          comics: 1,
+          firstAt: now.getTime(),
+          lastAt: now.getTime(),
+        },
+      }),
+    );
+  });
+  await page.goto("/#/home/stats");
+  await expect(page.getByRole("grid", { name: "阅读热力图" })).toBeVisible();
+  expect(await lightSurfaces(page)).toEqual([]);
+  await shot(page, "stats-dark");
+
   await page.evaluate(() => localStorage.setItem("jm_theme_mode", "light"));
   await page.reload();
   await expect(page.locator("html")).not.toHaveClass(/dark/);

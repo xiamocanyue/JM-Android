@@ -155,8 +155,15 @@ export default function FavoritesPage(props: {
     }
     if (saved > 0) window.scrollTo({ top: saved });
   }, [favoriteData, favoriteFolderId, favoritePage, favoriteSort]);
-  useEffect(
-    () => () => {
+  /**
+   * Persist the scroll position while it happens, not in the unmount cleanup:
+   * Android may kill the WebView without ever running that cleanup, and by the
+   * time the cleanup runs `window.scrollY` already belongs to the next page.
+   * `pagehide` covers the ordinary "closed the app" case.
+   */
+  useEffect(() => {
+    let lastWrite = 0;
+    const writeScroll = () => {
       try {
         if (window.scrollY > 0) {
           sessionStorage.setItem(
@@ -167,9 +174,24 @@ export default function FavoritesPage(props: {
       } catch {
         // ignore
       }
-    },
-    [favoriteFolderId, favoritePage, favoriteSort],
-  );
+    };
+    const save = () => {
+      const now = Date.now();
+      // `sessionStorage` is synchronous; writing on every scroll frame is
+      // visible as jank on a long list.
+      if (now - lastWrite < 250) return;
+      lastWrite = now;
+      writeScroll();
+    };
+    const onPageHide = () => writeScroll();
+    window.addEventListener("scroll", save, { passive: true });
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      writeScroll();
+      window.removeEventListener("scroll", save);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [favoriteFolderId, favoritePage, favoriteSort]);
 
   const toggleFavorite = async (aid: string) => {
     if (!aid) return;
@@ -766,7 +788,7 @@ export default function FavoritesPage(props: {
                   {batchMode ? (
                     <button
                       type="button"
-                      className="flex-none text-zinc-700"
+                      className="flex-none p-2 text-zinc-700"
                       aria-label={`选择 ${title}`}
                       onClick={() => toggleSelect(aid)}
                       disabled={!aid}

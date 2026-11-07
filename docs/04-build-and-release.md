@@ -36,6 +36,72 @@
 
 > 版本名刻意不带 `jm-` 前缀：应用内"检查更新"会把 `0.1.25+jm-xxx` 判定为正式渠道并提示升级回官方版，`+darkmode` 会被判定为 dev 渠道从而跳过检查，避免自建版本被官方包覆盖。
 
+## 本机构建环境（2026-11 现状，重要）
+
+## 受限沙箱下的构建（Windows，可选）
+
+有些环境（文件系统白名单、容器、受管 CI）**只允许在某个工作目录内写入**，而 Gradle / Kotlin /
+cargo / NDK clang 默认都要往用户目录里写（`.gradle`、`.cargo`、`%TEMP%`、`%LOCALAPPDATA%\kotlin`）。
+不处理就会看到一串看起来毫不相关的错：
+
+| 症状 | 真正原因 |
+| --- | --- |
+| `Could not initialize native services / Failed to load native library 'native-platform.dll'`、`.lock (拒绝访问)` | `.gradle` 不可写 |
+| `kotlin-compiler-in-buildrc-….alive: AccessDeniedException` | `%TEMP%` 不可写 |
+| `clang: error: unable to make temporary file: Permission denied` | `%TEMP%` 不可写 |
+| `UNEXPECTED TOP-LEVEL EXCEPTION` / `writeDebugAarMetadata` 失败，路径在 `.cargo\registry\…\tauri-2.9.5\mobile\android\build` | cargo registry 里的 tauri android 工程要可写 |
+
+因此构建前先把四个可写位置挪进工作区（`<work>` 指你有写权限的目录）：
+
+```powershell
+$work = 'D:\build\jm'      # 换成自己的可写目录
+$env:GRADLE_USER_HOME     = "$work\gradle-home"
+$env:CARGO_HOME           = "$work\cargo-home"
+$env:TEMP = $env:TMP      = "$work\tmp"
+$env:GRADLE_OPTS          = "-Djava.io.tmpdir=$env:TEMP"
+$env:GRADLE_RO_DEP_CACHE  = "$env:USERPROFILE\.gradle\caches"   # 只读复用旧依赖缓存
+```
+
+把 `$env:USERPROFILE\.gradle\wrapper\dists` 与 `$env:USERPROFILE\.cargo\registry` 镜像到上面两个
+home 里，就不用重新下载 Gradle 发行包和全部 crate。
+
+还剩一个坑：Gradle 里那个 `:app:rustBuild*` 任务（`buildSrc` 的 `RustPlugin`）要 `exec` 一个叫
+`cargo` 的进程，在这种沙箱下 **Gradle 的 native 进程启动器一律报 `CreateProcess error=2`**（普通
+JVM 的 `ProcessBuilder` 反而正常，`PATH`、CWD 都验证过没问题）。绕法是**把 Rust 那步拿出来自己跑**，
+再让 Gradle 跳过该任务：
+
+```powershell
+# 1) 前端（会被嵌进 .so，所以必须先跑）
+cd <repo>\jm
+pnpm build
+
+# 2) arm64 的 Rust 库（NDK 的 clang 包装器 + 工作区 TEMP）
+$ndk = "$env:ANDROID_HOME\ndk\29.0.13846066\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndk\aarch64-linux-android24-clang.cmd"
+$env:CC_aarch64_linux_android  = "$ndk\aarch64-linux-android24-clang.cmd"
+$env:CXX_aarch64_linux_android = "$ndk\aarch64-linux-android24-clang++.cmd"
+$env:AR_aarch64_linux_android  = "$ndk\llvm-ar.exe"
+cd src-tauri
+# ⚠ 必须带 custom-protocol，否则打进 .so 的是 dev 模式：前端资产不嵌入，
+#    真机启动会去连 http://localhost:1420 然后报 "Failed to request ..."
+cargo build --release --target aarch64-linux-android --features tauri/custom-protocol
+Copy-Item target\aarch64-linux-android\release\libjm_lib.so `
+  gen\android\app\src\main\jniLibs\arm64-v8a\libjm_lib.so -Force
+
+# 3) Gradle 只做打包（注意 -x 与 Kotlin in-process）
+cd gen\android
+gradle assembleUniversalRelease -x :app:rustBuildArm64Release `
+  -Pkotlin.compiler.execution.strategy=in-process `
+  -PtargetList=aarch64 -ParchList=arm64 -PabiList=arm64-v8a --no-daemon
+```
+
+产物：`gen\android\app\build\outputs\apk\universal\release\app-universal-release.apk`，
+再按老规矩用 `apksigner verify` / `aapt2 dump badging` / 双次哈希三道 gate 复制到 `out\`。
+
+> 能跑通 `tauri android build` 的机器（普通开发机、官方 CI）不需要上面这些；它们只是受限环境的绕行方案。
+> 绕开 CLI 时还有两件事要自己盯：`app/tauri.properties` 的 versionName/versionCode 不会自动重新生成；
+> 产出的 `.so` 里必须能查到 `dist/assets` 的 JS 文件名，否则就是打成了 dev 包。
+
 ## 上游 CI 的官方构建配方
 
 `.github/workflows/*.yml`：Node 24 + pnpm 9、Rust stable（4 个 Android target）、JDK 17、

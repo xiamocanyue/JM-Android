@@ -16,7 +16,7 @@ export default function ListViewToggle(props: ListViewToggleProps) {
       <button
         type="button"
         aria-pressed={!isCard}
-        className={`h-7 rounded-md px-2 ${!isCard ? "bg-zinc-900 text-white" : "text-zinc-700"}`}
+        className={`h-9 rounded-md px-2 ${!isCard ? "bg-zinc-900 text-white" : "text-zinc-700"}`}
         onClick={() => props.onChange("list")}
       >
         <span className="flex items-center gap-1">
@@ -27,7 +27,7 @@ export default function ListViewToggle(props: ListViewToggleProps) {
       <button
         type="button"
         aria-pressed={isCard}
-        className={`h-7 rounded-md px-2 ${isCard ? "bg-zinc-900 text-white" : "text-zinc-700"}`}
+        className={`h-9 rounded-md px-2 ${isCard ? "bg-zinc-900 text-white" : "text-zinc-700"}`}
         onClick={() => props.onChange("card")}
       >
         <span className="flex items-center gap-1">

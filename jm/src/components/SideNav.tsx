@@ -11,10 +11,11 @@ import {
   Search,
   Settings,
   Tags,
+  TrendingUp,
 } from "lucide-react";
 
-/** The three reader destinations share one mobile entry point. */
-const SHELF_PATHS = ["/home/favorites", "/home/cached", "/home/history"];
+/** The reader destinations share one mobile entry point. */
+const SHELF_PATHS = ["/home/favorites", "/home/cached", "/home/history", "/home/stats"];
 
 const SHELF_ITEMS = [
   {
@@ -34,6 +35,12 @@ const SHELF_ITEMS = [
     label: "浏览记录",
     description: "继续上次的阅读",
     Icon: Clock,
+  },
+  {
+    to: "/home/stats",
+    label: "阅读统计",
+    description: "热力图与累计时长",
+    Icon: TrendingUp,
   },
 ];
 
@@ -264,6 +271,12 @@ export default function SideNav(props: {
             <span className="flex items-center gap-2 leading-none">
               <Clock className={iconClass} />
               浏览记录
+            </span>
+          </NavLink>
+          <NavLink to="/home/stats" className={navLinkClass}>
+            <span className="flex items-center gap-2 leading-none">
+              <TrendingUp className={iconClass} />
+              阅读统计
             </span>
           </NavLink>
           <NavLink to="/home/search" className={navLinkClass}>

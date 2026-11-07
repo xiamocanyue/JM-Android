@@ -70,6 +70,11 @@ function TextInput(props: ComponentPropsWithoutRef<"input">) {
   return (
     <input
       {...props}
+      // Every field here is an account name, a password or an e-mail: none of
+      // them wants Gboard's sentence capitalisation or spell correction.
+      autoCapitalize="none"
+      autoCorrect="off"
+      spellCheck={false}
       className={[
         "h-11 rounded-pill border border-zinc-300 bg-white px-4 text-sm text-zinc-900",
         "placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none focus:ring-2 focus:ring-zinc-200",
@@ -515,7 +520,7 @@ function RegisterTab() {
         disabled={captchaLoading}
       >
         {captchaImg ? (
-          <img src={captchaImg} alt="验证码" className="h-12 object-contain" />
+          <img src={captchaImg} alt="验证码" className="h-12 w-[120px] object-contain" />
         ) : (
           "点击加载验证码"
         )}
@@ -1074,7 +1079,7 @@ export default function LoginPage(props: { onLoggedIn: (session: Session) => voi
   );
 
   return (
-    <div className="safe-area-top relative flex min-h-screen items-center justify-center overflow-hidden bg-zinc-100 p-4 text-zinc-900 sm:p-6">
+    <div className="safe-area-top safe-area-bottom relative flex min-h-screen items-center justify-center overflow-hidden bg-zinc-100 p-4 text-zinc-900 sm:p-6">
       <div
         className="pointer-events-none absolute inset-0 opacity-70"
         aria-hidden="true"

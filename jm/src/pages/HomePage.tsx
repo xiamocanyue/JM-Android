@@ -12,7 +12,7 @@ import Loading from "../components/Loading";
 import PageHeader from "../components/PageHeader";
 import { getImgBase } from "../config/endpoints";
 import { type ViewMode, usePersistedViewMode } from "../hooks/usePersistedViewMode";
-import { readJsonStorage, removeStorage, writeJsonStorage } from "../utils/storage";
+import { readJsonStorage, readStorage, removeStorage, writeJsonStorage, writeStorage } from "../utils/storage";
 
 type RawRecord = Record<string, unknown>;
 
@@ -178,7 +178,11 @@ export default function HomePage(props: {
 }) {
   const [promote, setPromote] = useState<unknown[] | null>(null);
   const [promoteError, setPromoteError] = useState<string>("");
-  const [homeFilter, setHomeFilter] = useState<string>("全部");
+  // Survives opening a comic and coming back — and an Android process kill.
+  const [homeFilter, setHomeFilter] = useState<string>(() => readStorage("jm_home_filter") ?? "全部");
+  useEffect(() => {
+    writeStorage("jm_home_filter", homeFilter);
+  }, [homeFilter]);
   const [viewMode, setViewMode] = usePersistedViewMode(HOME_VIEW_KEY, "card");
   const latestFallback = useMemo(
     () => loadLatestFallback(props.session.user.uid),
@@ -271,8 +275,12 @@ export default function HomePage(props: {
         : String(latestError)
       : "";
 
+  // No `min-h-[calc(100vh-8rem)]` on the root below: on a phone it stacked on
+  // top of the bottom-bar space the layout already reserves and made every short
+  // list "scroll" by a status bar's worth. Desktop cancelled it via
+  // `md:min-h-0` before, so nothing changes above the md breakpoint.
   return (
-    <div className="flex min-h-[calc(100vh-8rem)] flex-col gap-6 pb-2 pt-1 md:min-h-0">
+    <div className="flex flex-col gap-6 pb-2 pt-1">
       <PageHeader
         eyebrow="JM · 最近更新"
         title="发现"

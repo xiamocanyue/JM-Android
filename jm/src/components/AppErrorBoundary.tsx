@@ -36,7 +36,7 @@ export default class AppErrorBoundary extends Component<
     if (!this.state.error) return this.props.children;
 
     return (
-      <main className="safe-area-top flex min-h-[100dvh] items-center justify-center bg-zinc-100 p-5 text-zinc-900">
+      <main className="safe-area-top safe-area-bottom flex min-h-[100dvh] items-center justify-center bg-zinc-100 p-5 text-zinc-900">
         <section
           className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 shadow-sm"
           role="alert"

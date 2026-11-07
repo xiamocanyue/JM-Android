@@ -900,7 +900,7 @@ export default function ComicDetailPage(props: {
   ]);
 
   return (
-    <div className="safe-area-top min-h-screen bg-zinc-100 p-4 text-zinc-900 sm:p-6">
+    <div className="safe-area-top safe-area-bottom min-h-screen bg-zinc-100 p-4 text-zinc-900 sm:p-6">
       <div className="mx-auto flex w-full min-w-0 max-w-[900px] flex-col gap-4">
         <div className="flex flex-col gap-3 rounded-lg bg-white px-4 py-4 md:flex-row md:items-center md:justify-between">
           {/* Hero: a small cover next to the metadata reads as "this work" far

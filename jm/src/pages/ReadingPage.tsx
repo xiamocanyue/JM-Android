@@ -12,13 +12,22 @@ import { formatChapterTitle, toNavigationId } from "../reading/navigation";
 import type { ChapterNavItem } from "../reading/navigation";
 import { createReadingAdapter } from "../sources/readingAdapter";
 import type { ReadImage, ReadingAdapter } from "../sources/readingAdapter";
+import {
+  registerBackHandler,
+  setImmersive,
+  setKeepScreenOn,
+  setVolumeKeyPaging,
+} from "../platform/shell";
+import { startReadingClock } from "../stats/readingClock";
 import ReadingPageMenu from "./ReadingPageMenu";
 import ReadingPullContainer from "./ReadingPullContainer";
 import {
   DEFAULT_READ_IMG_SCALE,
   getContinuousReading,
   getReadImageScale,
+  getReadImmersive,
   getReadMaxConcurrency,
+  getReadVolumeKeys,
   getReadWheelMultiplier,
   MAX_READ_IMG_SCALE,
   MIN_READ_IMG_SCALE,
@@ -36,6 +45,20 @@ type LoadInfoStats = {
 type ProcessedMap = Record<number, { url?: string; error?: string; retries?: number }>;
 
 type Ref<T> = { current: T };
+
+/**
+ * Height of a page that has not been measured yet, used to size the virtual
+ * list's placeholders. Vertical manga pages run about 1.4–1.6x their width, and
+ * the reader column is `min(900px, viewport - page padding)` — a flat 1060px is
+ * calibrated for desktop and overshot a phone page by roughly 2x, which made
+ * fast scrolling jump whenever a placeholder got its real height.
+ */
+function estimatePageHeight(): number {
+  const viewport = typeof window === "undefined" ? 412 : window.innerWidth;
+  const padding = viewport >= 640 ? 48 : 32;
+  const column = Math.max(240, Math.min(900, viewport - padding));
+  return Math.round(column * 1.5);
+}
 
 type ReadingSchedulerProps = {
   aid: string;
@@ -89,7 +112,7 @@ const ReadingLoadInfo = memo(function ReadingLoadInfo(props: {
   }, [open, loadComplete]);
   const infoTone = props.errorCount > 0 ? "text-red-200" : loadComplete ? "text-emerald-200" : "text-white";
   return (
-    <div className="fixed right-4 top-10 z-40 flex flex-col items-end">
+    <div className="fixed right-[calc(var(--safe-area-right,0px)+1rem)] top-[calc(var(--safe-area-top,0px)+2.5rem)] z-40 flex flex-col items-end">
       <button
         type="button"
         className="glass-scrim inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs text-white"
@@ -628,11 +651,16 @@ function ProcessedImage(props: {
   }
 
   return (
+    // `pointer-events-none` on the image: Android pops its own "save image /
+    // search image" sheet on a long press, and `draggable` only covers the
+    // desktop drag (`-webkit-touch-callout` is ignored there). Taps still reach
+    // the container that owns the menu toggle.
     <div ref={ref} className={containerClass} style={containerStyle}>
       <img
         src={props.processedUrl}
         loading="lazy"
-        className="h-full w-full object-contain"
+        decoding="async"
+        className="pointer-events-none h-full w-full object-contain"
         alt={props.alt}
         draggable={false}
         onDragStart={(e) => e.preventDefault()}
@@ -876,14 +904,27 @@ function useReadingWindow(params: {
   const [isViewportActive, setIsViewportActive] = useState(false);
   const [itemBaseHeights, setItemBaseHeights] = useState<Record<number, number>>({});
   const savePageTimerRef = useRef<number | null>(null);
+  /**
+   * The progress write that is still waiting out the debounce window. Android
+   * freezes timers once the WebView is backgrounded — and a kill runs no
+   * cleanup at all — so the pending write is kept as a closure (`visibilitychange`,
+   * `pagehide` and unmount flush it) instead of being dropped by `clearTimeout`.
+   */
+  const pendingPageWriteRef = useRef<(() => void) | null>(null);
   const initialScrollDoneRef = useRef(false);
   const viewportActiveRef = useRef(false);
 
   const heightPrefix = useMemo(() => {
     const prefix = new Array(params.imagesLength + 1);
     prefix[0] = 0;
+    // Height of a page whose real height is not measured yet. Reusing the last
+    // measured page beats the caller's flat guess, which is calibrated for a
+    // ~700px-wide desktop column: on a phone that overshoots by ~2x, so every
+    // placeholder that got its real height collapsed at once while scrolling.
+    const measured = Object.values(itemBaseHeights);
+    const fallback = measured.length > 0 ? measured[measured.length - 1] : params.defaultItemHeight;
     for (let i = 0; i < params.imagesLength; i += 1) {
-      const base = itemBaseHeights[i] ?? params.defaultItemHeight;
+      const base = itemBaseHeights[i] ?? fallback;
       const scaled = Math.max(1, Math.round(base * params.effectiveScale));
       prefix[i + 1] = prefix[i] + scaled + params.itemGap;
     }
@@ -955,18 +996,18 @@ function useReadingWindow(params: {
           params.pageIndexRef.current = nextPage;
           setCurrentPage(nextPage);
           if (savePageTimerRef.current) window.clearTimeout(savePageTimerRef.current);
-          savePageTimerRef.current = window.setTimeout(() => {
-            const entry: ReadProgress = {
-              aid: params.aid,
-              source: "jm",
-              updatedAt: Date.now(),
-              title: params.readTitle,
-              coverUrl: params.coverUrl || undefined,
-              chapterId: params.chapterMeta.chapterId,
-              chapterSort: params.chapterMeta.chapterSort,
-              chapterName: params.chapterMeta.chapterName,
-              pageIndex: nextPage,
-            };
+          const entry: ReadProgress = {
+            aid: params.aid,
+            source: "jm",
+            updatedAt: Date.now(),
+            title: params.readTitle,
+            coverUrl: params.coverUrl || undefined,
+            chapterId: params.chapterMeta.chapterId,
+            chapterSort: params.chapterMeta.chapterSort,
+            chapterName: params.chapterMeta.chapterName,
+            pageIndex: nextPage,
+          };
+          pendingPageWriteRef.current = () => {
             try {
               upsertReadProgress(entry);
               void (async () => {
@@ -980,6 +1021,12 @@ function useReadingWindow(params: {
             } catch {
               // ignore
             }
+          };
+          savePageTimerRef.current = window.setTimeout(() => {
+            savePageTimerRef.current = null;
+            const write = pendingPageWriteRef.current;
+            pendingPageWriteRef.current = null;
+            write?.();
           }, 400);
         }
       });
@@ -1019,8 +1066,25 @@ function useReadingWindow(params: {
   }, [heightPrefix, params.imagesLength, params.startPage]);
 
   useEffect(() => {
+    const flush = () => {
+      if (savePageTimerRef.current) {
+        window.clearTimeout(savePageTimerRef.current);
+        savePageTimerRef.current = null;
+      }
+      const write = pendingPageWriteRef.current;
+      pendingPageWriteRef.current = null;
+      write?.();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      if (savePageTimerRef.current) window.clearTimeout(savePageTimerRef.current);
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      // Walking away is as final as a kill: write whatever is still pending.
+      flush();
     };
   }, []);
 
@@ -1182,7 +1246,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
       className="relative scroll-mt-4"
     >
       {props.showBoundary ? (
-        <div className="pointer-events-none sticky top-2 z-20 mb-2 flex justify-center">
+        <div className="pointer-events-none sticky top-[calc(var(--safe-area-top,0px)+0.5rem)] z-20 mb-2 flex justify-center">
           <div className="rounded-pill bg-black/60 px-3 py-1 text-[11px] text-white shadow backdrop-blur">
             {chapterTitle}
           </div>
@@ -1247,7 +1311,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
         segmentNums={segmentNums}
         chapterMeta={chapterMeta}
         effectiveScale={props.effectiveScale}
-        defaultItemHeight={1060}
+        defaultItemHeight={estimatePageHeight()}
         itemGap={0}
         overscan={12}
         processed={processed}
@@ -1298,6 +1362,8 @@ export default function ReadingPage(props: {
   const pendingAnchorRef = useRef<{ chapterId: string; top: number } | null>(null);
   const pendingScrollChapterRef = useRef<string | null>(null);
   const [headerVisible, setHeaderVisible] = useState(false);
+  const [volumeKeys, setVolumeKeys] = useState(() => getReadVolumeKeys());
+  const [immersive, setImmersiveState] = useState(() => getReadImmersive());
   const [albumMeta, setAlbumMeta] = useState<{ title: string; author: string } | null>(null);
   const { showToast } = useToast();
 
@@ -1616,7 +1682,77 @@ export default function ReadingPage(props: {
   const triggerMenu = useCallback(() => setHeaderVisible((visible) => !visible), []);
   const showMenu = useCallback(() => setHeaderVisible(true), []);
 
+  /**
+   * Immersive reader: hide the system bars and keep the panel lit while a
+   * chapter is open. Hiding them also collapses the insets the edge-to-edge
+   * plugin reports, so the safe-area padding above disappears with them. The
+   * bars come back on the way out, and an edge swipe reveals them transiently.
+   */
   useEffect(() => {
+    setKeepScreenOn(true);
+    return () => setKeepScreenOn(false);
+  }, []);
+
+  useEffect(() => {
+    if (!immersive) return;
+    setImmersive(true);
+    return () => setImmersive(false);
+  }, [immersive]);
+
+  /**
+   * 阅读统计的心跳。换章节时先停旧表再开新表（`markOpened` 会把新章节记进当天
+   * 的去重表）；离开阅读页时 `stop()` 会把最后一段补记掉。计时器只在前台走，
+   * 具体取舍见 src/stats/readingClock.ts。
+   */
+  useEffect(() => {
+    const clock = startReadingClock(props.aid, props.chapterId);
+    return () => clock.stop();
+  }, [props.aid, props.chapterId]);
+
+  /**
+   * Android back, asked before the WebView history is touched: an open menu
+   * answers the gesture itself, so back closes the menu instead of leaving the
+   * chapter (and, on Android 15+, instead of leaving the app).
+   */
+  useEffect(() => {
+    if (!headerVisible) return;
+    return registerBackHandler(() => {
+      setHeaderVisible(false);
+      return true;
+    });
+  }, [headerVisible]);
+
+  /** Volume rocker as a page turn — opt-in, see 设置 · 阅读. */
+  useEffect(
+    () =>
+      subscribeSettings(() => {
+        setVolumeKeys(getReadVolumeKeys());
+        setImmersiveState(getReadImmersive());
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    if (!volumeKeys) {
+      setVolumeKeyPaging(null);
+      return;
+    }
+    setVolumeKeyPaging((delta) => {
+      if (leavingRef.current) return;
+      const step = Math.max(240, Math.round(window.innerHeight * 0.86));
+      window.scrollBy({ top: delta * step, left: 0, behavior: "smooth" });
+    });
+    return () => setVolumeKeyPaging(null);
+  }, [volumeKeys]);
+
+  /**
+   * Layout effect on purpose: the listener has to be live before the reader is
+   * ever painted, otherwise a key pressed in the frame right after the chapter
+   * container appears — exactly what a hard-pressed shortcut (or a fast phone
+   * client, or a slow first paint) produces — falls on the floor and the menu
+   * never opens.
+   */
+  useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || isEditingKeyTarget(event.target)) return;
       if (event.key === "Escape") {
@@ -1669,7 +1805,7 @@ export default function ReadingPage(props: {
   return (
     <ReadingPullContainer
       rootRef={rootRef}
-      className="safe-area-top min-h-screen bg-zinc-100 p-4 text-zinc-900 sm:p-6"
+      className="safe-area-top safe-area-bottom select-none relative min-h-screen bg-zinc-100 p-4 text-zinc-900 sm:p-6"
       loading={false}
       onRefresh={handleRefresh}
       canPullUp={Boolean(nextChapter)}
@@ -1745,7 +1881,7 @@ export default function ReadingPage(props: {
         })}
 
         {activeActivity.total > 0 ? (
-          <div className="glass-scrim fixed bottom-6 right-4 z-30 rounded-full px-3 py-1 text-xs text-white">
+          <div className="glass-scrim fixed bottom-[calc(var(--safe-area-bottom,0px)+1.5rem)] right-[calc(var(--safe-area-right,0px)+1rem)] z-30 rounded-full px-3 py-1 text-xs tabular-nums text-white">
             {activeActivity.page}/{activeActivity.total}
           </div>
         ) : null}

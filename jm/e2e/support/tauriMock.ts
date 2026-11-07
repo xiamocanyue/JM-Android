@@ -99,6 +99,14 @@ type MockOptions = {
   exportDefaultDir?: string;
   /** login 命令是否失败（用于测「自动登录也失败才回登录页」）。 */
   loginShouldFail?: boolean;
+  /**
+   * `loginShouldFail` 的失败性质：
+   * - `auth`（默认）：账号密码错，凭据应被清掉；
+   * - `network`：超时/断网，凭据必须保留（冷启动域名探测慢就是这种）。
+   */
+  loginFailKind?: "auth" | "network";
+  /** 网络类失败时的错误文案，默认模拟 reqwest 的连接失败。 */
+  loginFailMessage?: string;
   /** 是否预置一份有效登录态（默认 true；false 用来模拟「登录态丢失」）。 */
   hasSession?: boolean;
   /** 预置「游客态」会话（uid=guest、无 cookie），用来测「进页面才自动登录」。 */
@@ -139,6 +147,13 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
         : "/tmp/mock-update.bin";
 
     const loginShouldFail = payload.loginShouldFail === true;
+    const loginFailKind: "auth" | "network" = payload.loginFailKind === "network" ? "network" : "auth";
+    const loginFailMessage =
+      typeof payload.loginFailMessage === "string" && payload.loginFailMessage
+        ? payload.loginFailMessage
+        : loginFailKind === "network"
+          ? "request failed: error sending request for url (https://example.invalid/login) [connect timeout]"
+          : "login failed (mock)";
 
     const defaultSession = {
       user: {
@@ -275,7 +290,7 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
       (window as any).__mockInvokeCalls.push({ cmd, args: args ?? {} });
       switch (cmd) {
         case "login": {
-          if (loginShouldFail) throw new Error("login failed (mock)");
+          if (loginShouldFail) throw new Error(loginFailMessage);
           const username = String(args?.username ?? "e2e-user");
           return {
             user: {
