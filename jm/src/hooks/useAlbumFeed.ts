@@ -1,0 +1,199 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { isAuthExpiredError } from "../auth/errors";
+
+export type AlbumEntry = {
+  aid: string;
+  title: string;
+  author: string;
+  coverUrl?: string;
+};
+
+type Folder = { id: string; name: string };
+
+function firstText(...values: unknown[]): string {
+  return values.find((value): value is string => typeof value === "string" && value.length > 0) ?? "";
+}
+
+export function parseAlbumPage(data: {
+  list?: Array<{
+    id?: string | number;
+    aid?: string | number;
+    name?: string;
+    title?: string;
+    album_name?: string;
+    author?: string;
+    author_name?: string;
+    coverUrl?: string;
+  }>;
+  total?: number | string;
+  folder_list?: Array<{ FID?: string | number; name?: string }>;
+}, fallbackTitle: string) {
+  const list = Array.isArray(data?.list) ? data.list : [];
+  const items: AlbumEntry[] = [];
+  for (const row of list) {
+    const id = row?.id ?? row?.aid;
+    if (typeof id !== "string" && typeof id !== "number") continue;
+    const aid = String(id).trim();
+    if (!aid || aid === "-1") continue;
+    items.push({
+      aid,
+      title: firstText(row.name, row.title, row.album_name) || `${fallbackTitle} ${aid}`,
+      author: firstText(row.author, row.author_name),
+      coverUrl: firstText(row.coverUrl) || undefined,
+    });
+  }
+  const total = data?.total == null || data.total === "" ? NaN : Number(data.total);
+  const folders: Folder[] | undefined = Array.isArray(data?.folder_list)
+    ? data.folder_list.flatMap((folder) => {
+        const id = String(folder?.FID ?? "").trim();
+        const name = firstText(folder?.name);
+        return id && id !== "0" && name ? [{ id, name }] : [];
+      })
+    : undefined;
+  return { items, count: list.length, total: Number.isFinite(total) && total >= 0 ? total : null, folders };
+}
+
+export type AlbumFeedPage = {
+  items: AlbumEntry[];
+  count: number;
+  total: number | null;
+  folders?: Folder[];
+  pageKey?: string;
+};
+
+export type AlbumFeedSnapshot = {
+  buffer: AlbumEntry[];
+  limit: number;
+  nextPage: number;
+  received: number;
+  lastCount: number;
+  lastPageKey: string;
+  hasMore: boolean;
+  total: number | null;
+  folders?: Folder[];
+};
+
+const BATCH_SIZE = 20;
+// A detail-page mutation must invalidate an older list snapshot before returning to it.
+export const favoriteFeedRevision = { current: 0 };
+
+const emptyFeed: AlbumFeedSnapshot = {
+  buffer: [],
+  limit: BATCH_SIZE,
+  nextPage: 1,
+  received: 0,
+  lastCount: 0,
+  lastPageKey: "",
+  hasMore: true,
+  total: null,
+};
+
+export function useAlbumFeed(
+  fetchPage: (page: number) => Promise<AlbumFeedPage>,
+  onAuthExpired: () => void,
+  initial?: AlbumFeedSnapshot,
+  options?: { maxPagesPerFill?: number },
+) {
+  const maxPagesPerFill = options?.maxPagesPerFill ?? 4;
+  const [feed, setFeed] = useState(initial ?? emptyFeed);
+  const feedRef = useRef(feed);
+  const activeRequest = useRef<object | null>(null);
+  const [busy, setBusy] = useState(!initial);
+  const [failure, setFailure] = useState<{ text: string; reset: boolean } | null>(null);
+
+  function update(next: AlbumFeedSnapshot) {
+    feedRef.current = next;
+    setFeed(next);
+  }
+
+  const fill = useCallback(async (limit: number, reset: boolean) => {
+    if (activeRequest.current && !reset) return;
+    const request = {};
+    activeRequest.current = request;
+    setBusy(true);
+    setFailure(null);
+
+    let next = { ...(reset ? emptyFeed : feedRef.current), limit };
+    const buffer = [...next.buffer];
+    const seen = new Set(buffer.map((item) => item.aid));
+    let pagesFetched = 0;
+    try {
+      while (next.hasMore && buffer.length < limit && pagesFetched < maxPagesPerFill) {
+        const page = await fetchPage(next.nextPage);
+        if (activeRequest.current !== request) return;
+        pagesFetched += 1;
+        const pageKey = page.pageKey ?? page.items.map((item) => item.aid).join(",");
+        for (const item of page.items) {
+          if (seen.has(item.aid)) continue;
+          seen.add(item.aid);
+          buffer.push(item);
+        }
+        const received = next.received + page.count;
+        const total = page.total ?? next.total;
+        next = {
+          buffer: [...buffer],
+          limit,
+          nextPage: next.nextPage + 1,
+          received,
+          lastCount: page.count,
+          lastPageKey: pageKey,
+          hasMore: page.count > 0 && (total === null ? pageKey !== next.lastPageKey : received < total),
+          total,
+          folders: page.folders ?? next.folders,
+        };
+        update(next);
+      }
+      if (pagesFetched === 0) update(next);
+    } catch (error) {
+      if (activeRequest.current !== request) return;
+      if (!reset && pagesFetched === 0) update(next);
+      if (isAuthExpiredError(error)) {
+        onAuthExpired();
+        return;
+      }
+      setFailure({ text: error instanceof Error ? error.message : String(error), reset: reset && pagesFetched === 0 });
+    } finally {
+      if (activeRequest.current === request) {
+        activeRequest.current = null;
+        setBusy(false);
+      }
+    }
+  }, [fetchPage, maxPagesPerFill, onAuthExpired]);
+
+  const refresh = useCallback(() => fill(BATCH_SIZE, true), [fill]);
+
+  useEffect(() => {
+    if (!initial) void refresh();
+    return () => { activeRequest.current = null; };
+  }, [initial, refresh]);
+
+  const loadMore = () => fill(feedRef.current.limit + BATCH_SIZE, false);
+  const retry = () => failure?.reset ? refresh() : fill(feedRef.current.limit, false);
+
+  const remove = (aids: ReadonlySet<string>) => {
+    // Removing a server row can shift the first unseen item onto the last fetched page.
+    // Re-read that boundary page next time, keeping the current items and scroll position.
+    activeRequest.current = null;
+    const current = feedRef.current;
+    const rewind = current.hasMore && current.nextPage > 1 && current.lastCount > 0;
+    update({
+      ...current,
+      buffer: current.buffer.filter((item) => !aids.has(item.aid)),
+      nextPage: current.nextPage - Number(rewind),
+      received: current.received - (rewind ? current.lastCount : 0),
+      lastCount: rewind ? 0 : current.lastCount,
+      lastPageKey: rewind ? "" : current.lastPageKey,
+      total: current.total === null ? null : Math.max(0, current.total - aids.size),
+    });
+    setFailure(null);
+    setBusy(false);
+  };
+
+  const reloadFolders = async () => {
+    const { folders } = await fetchPage(1);
+    if (folders) update({ ...feedRef.current, folders });
+  };
+
+  return { feed, busy, failure, refresh, loadMore, retry, remove, reloadFolders };
+}

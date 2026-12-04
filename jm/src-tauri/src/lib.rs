@@ -26,7 +26,10 @@ static LOG_WRITER: OnceLock<Mutex<LogWriter>> = OnceLock::new();
 static LOG_LINE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static LOG_LEVEL: OnceLock<LogLevel> = OnceLock::new();
 static APP_CONFIG: OnceLock<Mutex<AppConfig>> = OnceLock::new();
+static HTTP_CLIENT_CACHE: OnceLock<Mutex<Option<(Option<String>, reqwest::Client)>>> =
+    OnceLock::new();
 static COVER_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+static COVER_TEMP_FILE_NONCE: AtomicUsize = AtomicUsize::new(0);
 static REGISTER_COOKIE_JAR: OnceLock<Arc<reqwest::cookie::Jar>> = OnceLock::new();
 static JM_API_BASES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static JM_API_BASE_INDEX: AtomicUsize = AtomicUsize::new(0);
@@ -778,6 +781,19 @@ fn stored_session_cookies() -> HashMap<String, String> {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
+    let mut cache = HTTP_CLIENT_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "http client cache lock poisoned".to_string())?;
+    let proxy = current_socks_proxy()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some((cached_proxy, client)) = cache.as_ref() {
+        if cached_proxy == &proxy {
+            return Ok(client.clone());
+        }
+    }
+
     let mut builder = reqwest::Client::builder()
         // A request without a deadline is the reason a cold start could sit on
         // "正在自动登录": `login` walks every candidate domain in turn, and a
@@ -785,16 +801,17 @@ fn http_client() -> Result<reqwest::Client, String> {
         // long after the frontend's own wait had expired. Failing fast keeps
         // the whole sweep inside that window.
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12));
-    if let Some(p) = current_socks_proxy() {
-        if !p.trim().is_empty() {
-            builder = builder
-                .proxy(reqwest::Proxy::all(&p).map_err(|e| format!("invalid proxy url: {e}"))?);
-        }
+        .timeout(Duration::from_secs(12))
+        .pool_max_idle_per_host(8);
+    if let Some(p) = &proxy {
+        builder =
+            builder.proxy(reqwest::Proxy::all(p).map_err(|e| format!("invalid proxy url: {e}"))?);
     }
-    builder
+    let client = builder
         .build()
-        .map_err(|e| format!("create http client failed: {e}"))
+        .map_err(|e| format!("create http client failed: {e}"))?;
+    *cache = Some((proxy, client.clone()));
+    Ok(client)
 }
 
 fn extract_build_tag(version: &str) -> Option<String> {
@@ -2132,6 +2149,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn http_client_reuses_connection_for_unchanged_proxy() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let original_proxy = config_state().lock().unwrap().socks_proxy.replace(proxy);
+            let clients = [http_client(), http_client()];
+            config_state().lock().unwrap().socks_proxy = original_proxy;
+
+            let server = tokio::spawn(async move {
+                // Both requests must arrive on the only connection we accept.
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                for _ in 0..2 {
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    stream
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            });
+
+            for client in clients {
+                let response = client
+                    .unwrap()
+                    .get("http://example.invalid/cover")
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+            }
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
     fn detects_chinese_auth_expired_messages() {
         assert!(is_auth_expired_api_error(200, "请先登录"));
         assert!(is_auth_expired_api_error(200, "登录态无效"));
@@ -3130,14 +3197,8 @@ async fn api_cover_cache(url: String, app: tauri::AppHandle) -> Result<String, S
         return Err("empty url".to_string());
     }
 
-    let _permit = cover_semaphore()
-        .acquire()
-        .await
-        .map_err(|_| "cover cache queue closed".to_string())?;
-
     let base = resolve_read_cache_dir(&app)?;
     let cover_dir = base.join("cover");
-    std::fs::create_dir_all(&cover_dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
     let clean_url = url.split('#').next().unwrap_or(&url);
     let clean_url = clean_url.split('?').next().unwrap_or(clean_url);
@@ -3155,39 +3216,76 @@ async fn api_cover_cache(url: String, app: tauri::AppHandle) -> Result<String, S
         return Ok(out_path.to_string_lossy().to_string());
     }
 
+    let _permit = cover_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "cover cache queue closed".to_string())?;
+    if out_path.exists() {
+        return Ok(out_path.to_string_lossy().to_string());
+    }
+
+    std::fs::create_dir_all(&cover_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let client = http_client()?;
     let mut last_err = None::<String>;
-    for attempt in 0..3 {
+    for attempt in 0..2 {
         let resp = client
             .get(&url)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(8))
             .send()
             .await;
-        match resp {
-            Ok(resp) => {
-                let status = resp.status();
-                if !status.is_success() {
-                    last_err = Some(format!("http status {}", status.as_u16()));
-                } else {
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| format!("read body failed: {e}"))?;
-                    std::fs::write(&out_path, &bytes)
-                        .map_err(|e| format!("write cache failed: {e}"))?;
-                    return Ok(out_path.to_string_lossy().to_string());
-                }
+        let bytes = match resp {
+            Ok(resp) if resp.status().is_success() => resp
+                .bytes()
+                .await
+                .map_err(|e| format!("read body failed: {e}")),
+            Ok(resp) => Err(format!("http status {}", resp.status().as_u16())),
+            Err(e) => Err(format!("request failed: {e}")),
+        };
+        match bytes {
+            Ok(bytes) => {
+                write_cached_cover(&out_path, &bytes)?;
+                return Ok(out_path.to_string_lossy().to_string());
             }
-            Err(e) => {
-                last_err = Some(format!("request failed: {e}"));
-            }
+            Err(e) => last_err = Some(e),
         }
-        if attempt < 2 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
     Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+}
+
+fn write_cached_cover(out_path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let (temp_path, mut file) = loop {
+        let nonce = COVER_TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let temp_path =
+            out_path.with_file_name(format!(".cover.{}.{nonce}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => break (temp_path, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create cache temp file failed: {e}")),
+        }
+    };
+
+    let write_result = file.write_all(bytes);
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("write cache failed: {e}"));
+    }
+
+    if let Err(e) = std::fs::rename(&temp_path, out_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        if !out_path.exists() {
+            return Err(format!("commit cover cache failed: {e}"));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3761,7 +3859,7 @@ fn resolve_read_cache_dir<R: tauri::Runtime>(
 }
 
 fn cover_semaphore() -> &'static tokio::sync::Semaphore {
-    COVER_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(4))
+    COVER_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(6))
 }
 
 fn resolve_data_dir() -> Result<std::path::PathBuf, String> {

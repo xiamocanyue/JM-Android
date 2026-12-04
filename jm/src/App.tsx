@@ -15,6 +15,7 @@ import Loading from "./components/Loading";
 import SideNav from "./components/SideNav";
 import StartupSplash from "./components/StartupSplash";
 import { ToastProvider, useToast } from "./components/Toast";
+import type { OpenHomeComic } from "./components/HomeSearchPanel";
 import HomePage from "./pages/HomePage";
 import {
   createReadingWorkFromChapters,
@@ -30,21 +31,15 @@ const LoginPage = lazy(() => import("./pages/LoginPage"));
 const FavoritesPage = lazy(() => import("./pages/FavoritesPage"));
 const CachedPage = lazy(() => import("./pages/CachedPage"));
 const DailyPage = lazy(() => import("./pages/DailyPage"));
-const CategoryRankPage = lazy(() => import("./pages/CategoryRankPage"));
 const HistoryPage = lazy(() => import("./pages/HistoryPage"));
-const SearchPage = lazy(() => import("./pages/SearchPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
-const StatsPage = lazy(() => import("./pages/StatsPage"));
 
 type HomeSub =
   | "home"
   | "favorites"
   | "cached"
   | "daily"
-  | "category_rank"
   | "history"
-  | "stats"
-  | "search"
   | "settings";
 
 type ReadingState = {
@@ -94,10 +89,7 @@ function normalizeHomeSub(value?: string): HomeSub {
     case "favorites":
     case "cached":
     case "daily":
-    case "category_rank":
     case "history":
-    case "stats":
-    case "search":
     case "settings":
     case "home":
       return value;
@@ -114,14 +106,8 @@ function homeTitle(sub: HomeSub) {
       return "已缓存";
     case "daily":
       return "签到";
-    case "category_rank":
-      return "分类与排行";
     case "history":
       return "浏览记录";
-    case "stats":
-      return "阅读统计";
-    case "search":
-      return "搜索";
     case "settings":
       return "设置";
     default:
@@ -313,19 +299,13 @@ function HomeLayout(props: {
                     />
                   }
                 />
-                <Route
-                  path="category_rank"
-                  element={<CategoryRankRoute session={props.session} onAuthExpired={props.onAuthExpired} />}
-                />
+                <Route path="category_rank" element={<Navigate to="/home/home" replace />} />
                 <Route
                   path="history"
                   element={<HistoryRoute session={props.session} onAuthExpired={props.onAuthExpired} />}
                 />
-                <Route path="stats" element={<StatsPage />} />
-                <Route
-                  path="search"
-                  element={<SearchRoute session={props.session} onAuthExpired={props.onAuthExpired} />}
-                />
+                <Route path="stats" element={<Navigate to="/home/home" replace />} />
+                <Route path="search" element={<LegacySearchRedirect />} />
                 <Route
                   path="settings"
                   element={<SettingsPage session={props.session} onLogout={props.onLogout} />}
@@ -348,8 +328,11 @@ function HomeRoute(props: { session: Session; onAuthExpired: () => void }) {
   const navigate = useNavigate();
   const location = useLocation();
   const fromPath = `${location.pathname}${location.search}`;
-  const openComic = useCallback(
-    (aid: string) => navigate(`/detail/${aid}`, { state: { fromPath } }),
+  const openComic = useCallback<OpenHomeComic>(
+    (aid, options) => navigate(`/detail/${aid}`, {
+      replace: options?.replace,
+      state: { fromPath: options?.fromPath ?? fromPath },
+    }),
     [fromPath, navigate],
   );
 
@@ -417,28 +400,6 @@ function CachedRoute(props: { session: Session }) {
   return <CachedPage session={props.session} onOpenComic={openComic} onOpenReader={openReader} />;
 }
 
-function CategoryRankRoute(props: { session: Session; onAuthExpired: () => void }) {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const fromPath = `${location.pathname}${location.search}`;
-  const openComic = useCallback(
-    (aid: string) => navigate(`/detail/${aid}`, { state: { fromPath } }),
-    [fromPath, navigate],
-  );
-
-  return (
-    <CategoryRankPage
-      session={props.session}
-      onAuthExpired={props.onAuthExpired}
-      onOpenComic={openComic}
-      onOpenSearch={(query) => {
-        writeStorage("jm_search_prefill", query);
-        navigate("/home/search");
-      }}
-    />
-  );
-}
-
 function HistoryRoute(props: { session: Session; onAuthExpired: () => void }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -472,16 +433,11 @@ function HistoryRoute(props: { session: Session; onAuthExpired: () => void }) {
   );
 }
 
-function SearchRoute(props: { session: Session; onAuthExpired: () => void }) {
-  const navigate = useNavigate();
+function LegacySearchRedirect() {
   const location = useLocation();
-  const fromPath = `${location.pathname}${location.search}`;
-  const openComic = useCallback(
-    (aid: string) => navigate(`/detail/${aid}`, { state: { fromPath } }),
-    [fromPath, navigate],
-  );
-
-  return <SearchPage session={props.session} onAuthExpired={props.onAuthExpired} onOpenComic={openComic} />;
+  const params = new URLSearchParams(location.search);
+  params.set("search", "1");
+  return <Navigate to={`/home/home?${params}`} replace />;
 }
 
 function DetailRoute(props: { session: Session; onAuthExpired: () => void }) {
@@ -502,7 +458,7 @@ function DetailRoute(props: { session: Session; onAuthExpired: () => void }) {
       onAuthExpired={props.onAuthExpired}
       onOpenSearch={(query) => {
         writeStorage("jm_search_prefill", query);
-        navigate("/home/search");
+        navigate("/home/home?search=1");
       }}
       onOpenReader={(target: ReadingTarget, startPage) =>
         navigate(buildReadingPath(target.work.workId, target.chapterId, target.chapterTitle), {

@@ -37,6 +37,9 @@ import type { ReadingTarget } from "../reading/navigation";
 import { createDetailAdapter } from "../sources/detailAdapter";
 import Loading from "../components/Loading";
 import CoverImage from "../components/CoverImage";
+import Modal from "../components/Modal";
+import { favoriteFeedRevision } from "../hooks/useAlbumFeed";
+import { saveAlbumTagsCache } from "../recommend/favoriteRecommend";
 
 type Album = {
   id: string | number;
@@ -306,6 +309,7 @@ export default function ComicDetailPage(props: {
 
   // The adapter answers with a URL once the album is known.
   const [coverUrl, setCoverUrl] = useState("");
+  const [coverPreviewOpen, setCoverPreviewOpen] = useState(false);
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -417,6 +421,9 @@ export default function ComicDetailPage(props: {
   const authorText = useMemo(() => toText(album?.author), [album?.author]);
   const authorList = useMemo(() => normalizeAuthorList(album?.author), [album?.author]);
   const tags = useMemo(() => (Array.isArray(album?.tags) ? album!.tags! : []), [album]);
+  useEffect(() => {
+    if (album && tags.length > 0) saveAlbumTagsCache(rootAid, tags);
+  }, [album, rootAid, tags]);
   const singleChapterId = useMemo(() => {
     if (!isSingle) return "";
     return toNavigationId(chapters[0]?.id) || rootAid;
@@ -523,11 +530,6 @@ export default function ComicDetailPage(props: {
     return chapters.find((chapter) => toNavigationId(chapter.id) === progress.chapterId) ?? null;
   }, [chapters, progress?.chapterId]);
 
-  const jumpToProgress = useCallback(() => {
-    if (!progressChapter) return;
-    openChapter(progressChapter, progress?.pageIndex ?? 1);
-  }, [openChapter, progress?.pageIndex, progressChapter]);
-
   const startOrResumeReading = useCallback(() => {
     const chapter = progressChapter ?? chapters[0];
     if (!chapter) return;
@@ -577,6 +579,7 @@ export default function ComicDetailPage(props: {
         const { invoke } = await import("@tauri-apps/api/core");
         if (!wasFavorite) {
           await adapter.toggleFavorite({ aid: rootAid });
+          favoriteFeedRevision.current += 1;
         }
         if (folderId !== "0") {
           await invoke("api_favorite_folder_move", {
@@ -584,6 +587,7 @@ export default function ComicDetailPage(props: {
             folderId,
             cookies: props.session.cookies,
           });
+          favoriteFeedRevision.current += 1;
         }
         await mutate();
         setFavSheetOpen(false);
@@ -610,6 +614,7 @@ export default function ComicDetailPage(props: {
     setToggleBusy(true);
     try {
       await adapter.toggleFavorite({ aid: rootAid });
+      favoriteFeedRevision.current += 1;
       await mutate();
       setFavSheetOpen(false);
       showToast({
@@ -635,6 +640,7 @@ export default function ComicDetailPage(props: {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("api_favorite_folder_add", { name, cookies: props.session.cookies });
+      favoriteFeedRevision.current += 1;
       setNewFavFolderName("");
       await loadFavoriteFolders();
       showToast({ ok: true, text: `已新建收藏夹「${name}」` });
@@ -907,14 +913,19 @@ export default function ComicDetailPage(props: {
               faster than a bare title block did. */}
           <div className="flex min-w-0 flex-1 gap-3.5">
             {coverUrl ? (
-              <div className="relative h-[104px] w-[78px] flex-none overflow-hidden rounded-lg bg-zinc-100">
+              <button
+                type="button"
+                aria-label="查看大封面"
+                className="relative h-[104px] w-[78px] flex-none overflow-hidden rounded-lg bg-zinc-100"
+                onClick={() => setCoverPreviewOpen(true)}
+              >
                 <CoverImage
                   src={coverUrl}
                   alt={title}
                   aid={rootAid}
                   className="h-full w-full object-cover"
                 />
-              </div>
+              </button>
             ) : null}
             <div className="flex min-w-0 flex-1 flex-col justify-center">
               <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500">
@@ -1267,7 +1278,7 @@ export default function ComicDetailPage(props: {
         {album ? (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-[320px_1fr]">
             <div className="flex flex-col gap-3">
-              <div className="rounded-lg bg-white p-4">
+              <div className="hidden rounded-lg bg-white p-4 md:block">
                 <div className="mb-3 text-sm font-medium text-zinc-900">封面</div>
                 <div className="relative">
                   <CoverImage
@@ -1286,15 +1297,15 @@ export default function ComicDetailPage(props: {
                     <button
                       type="button"
                       className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
-                      onClick={jumpToProgress}
-                      disabled={!progress?.chapterId}
+                      onClick={startOrResumeReading}
                     >
-                      继续阅读
+                      {progressChapter ? "继续阅读" : "开始阅读"}
                     </button>
                     <button
                       type="button"
-                      className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm text-zinc-900 hover:bg-zinc-50"
+                      className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
                       onClick={clearProgress}
+                      disabled={!progress}
                     >
                       清除
                     </button>
@@ -1595,6 +1606,25 @@ export default function ComicDetailPage(props: {
           </div>
         ) : null}
       </div>
+      {coverPreviewOpen && coverUrl ? (
+        <Modal
+          label="封面预览"
+          className="w-[min(92vw,720px)] max-w-none overflow-hidden rounded-xl bg-zinc-950 shadow-xl"
+          onClose={() => setCoverPreviewOpen(false)}
+        >
+          <div className="relative">
+            <CoverImage src={coverUrl} alt={title} className="h-[min(82dvh,900px)] w-full object-contain" />
+            <button
+              type="button"
+              aria-label="关闭封面预览"
+              className="absolute right-2 top-2 rounded-full bg-black/70 p-2 text-white"
+              onClick={() => setCoverPreviewOpen(false)}
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+        </Modal>
+      ) : null}
     </div>
   );
 }

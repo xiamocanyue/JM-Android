@@ -17,23 +17,21 @@
 :root {
   color-scheme: light;
 
-  /* Surfaces
-   * Light mode: window and cards are both near-white, so structure is carried
-   * by hairlines and by one recessed panel tone — not by stacked grey boxes. */
-  --jm-surface: 255 255 255; /* cards, popovers, toolbars (`bg-white`)        */
-  --jm-zinc-50: 247 247 247; /* inset panels + hover/selected feedback        */
-  --jm-zinc-100: 244 244 245; /* window background                            */
-  --jm-hairline: 232 232 235; /* extra-subtle separators                     */
+  /* Warm paper surfaces, with a darker recessed tone for inset panels. */
+  --jm-surface: 250 249 245; /* cards, popovers, toolbars (`bg-white`)        */
+  --jm-zinc-50: 237 234 227; /* inset panels + hover/selected feedback        */
+  --jm-zinc-100: 243 241 236; /* window background                            */
+  --jm-hairline: 226 223 216; /* extra-subtle separators                     */
 
   /* Neutral scale — four text levels: 900 ink / 700 body / 500 mute / 400 faint */
-  --jm-zinc-200: 232 232 235; /* borders / dividers                            */
+  --jm-zinc-200: 226 223 216; /* borders / dividers                            */
   --jm-zinc-300: 209 209 214; /* strong borders                               */
   --jm-zinc-400: 168 168 176; /* placeholders, faint text                     */
   --jm-zinc-500: 130 130 140; /* muted text                                   */
   --jm-zinc-600: 113 113 122; /* secondary text                                */
-  --jm-zinc-700: 59 59 64; /* body text                                       */
+  --jm-zinc-700: 74 74 79; /* body text                                       */
   --jm-zinc-800: 39 39 42; /* emphasised text, hover fill                      */
-  --jm-zinc-900: 10 10 10; /* primary text + inverted (dark) fills             */
+  --jm-zinc-900: 38 38 41; /* primary text + inverted (dark) fills             */
   --jm-zinc-950: 10 10 10; /* press states                                     */
 
   /* Frosted-glass surfaces ("liquid glass"): translucency, a specular top
@@ -66,14 +64,10 @@
 .dark {
   color-scheme: dark;
 
-  /* Near-black canvas: the window sits at #09090B, raised panels lift to
-     #131317 and cards to #18181B. The content — not the chrome — carries the
-     page, which is the whole point of a reader. Cards sit one step above the
-     window; `zinc-50` stays the *recessive* tone it is in light mode, so
-     insets keep reading as insets and `hover:bg-zinc-50` keeps its delta. */
-  --jm-surface: 24 24 27;
-  --jm-zinc-50: 19 19 23;
-  --jm-zinc-100: 9 9 11;
+  /* Keep cards a step lighter than inset panels and the window. */
+  --jm-surface: 25 25 30;
+  --jm-zinc-50: 21 21 25;
+  --jm-zinc-100: 14 14 17;
   --jm-hairline: 45 45 51;
 
   --jm-zinc-200: 45 45 51;
@@ -81,10 +75,10 @@
   --jm-zinc-400: 84 89 94;
   --jm-zinc-500: 125 130 135;
   --jm-zinc-600: 161 161 170;
-  --jm-zinc-700: 219 219 224;
-  --jm-zinc-800: 244 244 245;
-  --jm-zinc-900: 244 244 245;
-  --jm-zinc-950: 244 244 245;
+  --jm-zinc-700: 184 184 192;
+  --jm-zinc-800: 206 206 212;
+  --jm-zinc-900: 214 214 220;
+  --jm-zinc-950: 206 206 212;
 
   --jm-glass-alpha: 0.62;
   --jm-glass-line-alpha: 0.14;
@@ -133,8 +127,6 @@
   --jm-accent-fg: 255 255 255;
 }
 
-/* "amber" carries the sunset accent (#FF7A17 in dark, a deeper #E2620A in
-   light) — the one warm note on an otherwise achromatic surface. */
 :root[data-accent="amber"] {
   --jm-accent: 226 98 10;
   --jm-accent-strong: 194 78 6;
@@ -149,45 +141,75 @@
 
 .dark,
 .dark[data-accent="blue"] {
-  --jm-accent: 96 165 250;
-  --jm-accent-strong: 147 197 253;
+  --jm-accent: 118 156 211;
+  --jm-accent-strong: 149 178 221;
   --jm-accent-fg: 9 9 11;
 }
 
 .dark[data-accent="default"] {
-  --jm-accent: 244 244 245;
-  --jm-accent-strong: 228 228 231;
+  --jm-accent: 214 214 220;
+  --jm-accent-strong: 200 200 209;
   --jm-accent-fg: 9 9 11;
 }
 
 .dark[data-accent="purple"] {
-  --jm-accent: 167 139 250;
-  --jm-accent-strong: 196 181 253;
+  --jm-accent: 163 143 213;
+  --jm-accent-strong: 184 167 223;
   --jm-accent-fg: 9 9 11;
 }
 
 .dark[data-accent="cyan"] {
-  --jm-accent: 34 211 238;
-  --jm-accent-strong: 103 232 249;
+  --jm-accent: 91 179 194;
+  --jm-accent-strong: 124 199 211;
   --jm-accent-fg: 9 9 11;
 }
 
 .dark[data-accent="green"] {
-  --jm-accent: 74 222 128;
-  --jm-accent-strong: 134 239 172;
+  --jm-accent: 105 184 130;
+  --jm-accent-strong: 141 202 157;
   --jm-accent-fg: 9 9 11;
 }
 
 .dark[data-accent="amber"] {
-  --jm-accent: 255 122 23;
-  --jm-accent-strong: 255 194 133;
+  --jm-accent: 220 153 100;
+  --jm-accent-strong: 230 178 132;
   --jm-accent-fg: 9 9 11;
 }
 
 .dark[data-accent="pink"] {
-  --jm-accent: 244 114 182;
-  --jm-accent-strong: 249 168 212;
+  --jm-accent: 211 130 169;
+  --jm-accent-strong: 222 158 192;
   --jm-accent-fg: 9 9 11;
+}
+
+.jm-cover-img {
+  filter: brightness(1);
+  transition: filter 200ms ease, opacity 150ms ease;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
+.dark .jm-cover-img {
+  filter: brightness(0.85);
+}
+
+.jm-reading-warmth {
+  background-color: #ffaf4b;
+  mix-blend-mode: multiply;
+}
+
+.jm-reading-viewport {
+  touch-action: pan-y;
+}
+
+[data-reading-image-layer] {
+  transform-origin: center top;
+}
+
+[data-reading-zoomed] [data-reading-image-layer] {
+  touch-action: none;
+  cursor: grab;
 }
 
 html,

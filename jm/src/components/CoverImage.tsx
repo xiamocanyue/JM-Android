@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ImageOff } from "lucide-react";
 
 import { isCachedAid, useCachedAlbums } from "../cache/cachedAlbums";
@@ -11,119 +11,185 @@ type CoverImageProps = {
   aid?: string | number | null;
 };
 
-const coverCache = new Map<string, string>();
-const coverFetches = new Map<string, Promise<string>>();
+type CoverListener = (url: string | null) => void;
+type CoverRequest = { source: string; listeners: Set<CoverListener> };
 
-function immediateCover(src: string): string | null {
-  if (!src) return null;
-  const cached = coverCache.get(src);
-  if (cached) return cached;
-  return /^https?:\/\//.test(src) ? null : src;
+const MAX_COVER_REQUESTS = 6;
+const MAX_COVER_URLS = 192;
+const RETRY_DELAYS = [800, 1800];
+const coverCache = new Map<string, string>();
+const coverRequests = new Map<string, CoverRequest>();
+const coverQueue = new Set<CoverRequest>();
+let activeCoverRequests = 0;
+
+function immediateCover(source: string): string | null {
+  if (!source) return null;
+  return coverCache.get(source) ?? (/^https?:\/\//i.test(source) ? null : source);
 }
 
-async function fetchCover(src: string): Promise<string> {
-  const cached = coverCache.get(src);
-  if (cached) return cached;
+function drainCoverQueue() {
+  for (const request of coverQueue) {
+    if (activeCoverRequests >= MAX_COVER_REQUESTS) break;
+    coverQueue.delete(request);
+    activeCoverRequests += 1;
 
-  const inflight = coverFetches.get(src);
-  if (inflight) return inflight;
-
-  const task = (async () => {
-    const { invoke, convertFileSrc } = await import("@tauri-apps/api/core");
-    const path = await invoke<string>("api_cover_cache", { url: src });
-    const url = convertFileSrc(path, "jmcache");
-    coverCache.set(src, url);
-    return url;
-  })();
-
-  coverFetches.set(src, task);
-  try {
-    return await task;
-  } finally {
-    coverFetches.delete(src);
+    void (async () => {
+      let url: string | null = null;
+      try {
+        const { invoke, convertFileSrc } = await import("@tauri-apps/api/core");
+        const path = await invoke<string>("api_cover_cache", { url: request.source });
+        url = convertFileSrc(path, "jmcache");
+        coverCache.set(request.source, url);
+        if (coverCache.size > MAX_COVER_URLS) {
+          const oldest = coverCache.keys().next().value;
+          if (oldest !== undefined) coverCache.delete(oldest);
+        }
+      } catch {
+        // Each mounted cover decides whether it has retries remaining.
+      } finally {
+        coverRequests.delete(request.source);
+        activeCoverRequests -= 1;
+        request.listeners.forEach((listener) => listener(url));
+        drainCoverQueue();
+      }
+    })();
   }
+}
+
+function requestCover(source: string, listener: CoverListener) {
+  let request = coverRequests.get(source);
+  if (!request) {
+    request = { source, listeners: new Set() };
+    coverRequests.set(source, request);
+    coverQueue.add(request);
+  }
+  const task = request;
+  task.listeners.add(listener);
+  drainCoverQueue();
+
+  return () => {
+    task.listeners.delete(listener);
+    if (task.listeners.size === 0 && coverQueue.delete(task)) {
+      coverRequests.delete(source);
+    }
+  };
+}
+
+function Cover(props: { source: string; alt?: string; className?: string }) {
+  const { source, alt, className = "" } = props;
+  const placeholderRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const [nearViewport, setNearViewport] = useState(false);
+  const [url, setUrl] = useState(() => immediateCover(source));
+  const [loaded, setLoaded] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const failed = attempt > RETRY_DELAYS.length;
+
+  useLayoutEffect(() => {
+    const img = imgRef.current;
+    setLoaded(Boolean(img?.complete && img.naturalWidth > 0));
+  }, [url]);
+
+  useEffect(() => {
+    if (!source || url || failed || nearViewport) return;
+
+    const immediate = immediateCover(source);
+    if (immediate) {
+      setUrl(immediate);
+      return;
+    }
+    const placeholder = placeholderRef.current;
+    if (!placeholder || typeof IntersectionObserver === "undefined") {
+      setNearViewport(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        observer.disconnect();
+        setNearViewport(true);
+      },
+      { rootMargin: "320px 0px" },
+    );
+    observer.observe(placeholder);
+    return () => observer.disconnect();
+  }, [failed, nearViewport, source, url]);
+
+  useEffect(() => {
+    if (!nearViewport || !source || url || failed) return;
+
+    let unsubscribe: (() => void) | undefined;
+    const load = () => {
+      const immediate = immediateCover(source);
+      if (immediate) {
+        setUrl(immediate);
+        return;
+      }
+      unsubscribe = requestCover(source, (result) => {
+        if (result) setUrl(result);
+        else setAttempt(attempt + 1);
+      });
+    };
+
+    const delay = RETRY_DELAYS[attempt - 1];
+    const timer = delay === undefined ? undefined : window.setTimeout(load, delay);
+    if (timer === undefined) load();
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      unsubscribe?.();
+    };
+  }, [attempt, failed, nearViewport, source, url]);
+
+  if (!url) {
+    const loading = !failed && Boolean(source);
+    const label = failed ? "封面加载失败" : source ? "封面加载中" : "暂无封面";
+    return (
+      <div
+        ref={placeholderRef}
+        className={`${className} flex items-center justify-center bg-zinc-100 text-zinc-400 ${loading ? "animate-pulse" : ""}`}
+        role="img"
+        aria-label={alt ? `${alt} ${label}` : label}
+      >
+        {failed || !source ? <ImageOff className="h-5 w-5" aria-hidden="true" /> : null}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      ref={imgRef}
+      src={url}
+      alt={alt ?? ""}
+      className={`${className} jm-cover-img pointer-events-none select-none bg-zinc-100 transition-opacity duration-150 ${loaded ? "opacity-100" : "opacity-0"}`}
+      decoding="async"
+      draggable={false}
+      onLoad={() => setLoaded(true)}
+      onError={() => {
+        if (coverCache.get(source) === url) coverCache.delete(source);
+        setUrl(null);
+        setNearViewport(true);
+        setAttempt(attempt + 1);
+      }}
+    />
+  );
 }
 
 export default function CoverImage(props: CoverImageProps) {
   const source = props.src?.trim() ?? "";
   const cached = useCachedAlbums();
-  const [failed, setFailed] = useState(false);
-  const [resolved, setResolved] = useState<{ source: string; url: string | null }>(() => ({
-    source,
-    url: immediateCover(source),
-  }));
-
-  useEffect(() => {
-    setFailed(false);
-  }, [source]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const immediate = immediateCover(source);
-    if (!source || immediate) {
-      setResolved({ source, url: immediate });
-      return;
-    }
-    setResolved({ source, url: null });
-    void (async () => {
-      try {
-        const url = await fetchCover(source);
-        if (!cancelled) setResolved({ source, url });
-      } catch {
-        if (!cancelled) setResolved({ source, url: source });
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [source]);
-
-  const badge = isCachedAid(cached, props.aid) ? (
-    <span
-      data-cached-badge={String(props.aid)}
-      className="pointer-events-none absolute right-1 top-1 rounded bg-teal-600/90 px-1.5 py-0.5 text-[10px] font-medium leading-none text-white shadow-sm"
-    >
-      已缓存
-    </span>
-  ) : null;
-
-  const src = resolved.source === source ? resolved.url : immediateCover(source);
-  if (!src) {
-    return (
-      <>
-        <div
-          className={`${props.className ?? ""} flex items-center justify-center bg-zinc-100 text-zinc-400`}
-          role="img"
-          aria-label={props.alt ? `${props.alt} 暂无封面` : "暂无封面"}
-        >
-          <ImageOff className="h-5 w-5" aria-hidden="true" />
-        </div>
-        {badge}
-      </>
-    );
-  }
 
   return (
     <>
-      {failed ? (
-        <div
-          className={`${props.className ?? ""} flex items-center justify-center bg-zinc-100 text-zinc-400`}
-          role="img"
-          aria-label={props.alt ? `${props.alt} 封面加载失败` : "封面加载失败"}
+      <Cover key={source} source={source} alt={props.alt} className={props.className} />
+      {isCachedAid(cached, props.aid) ? (
+        <span
+          data-cached-badge={String(props.aid)}
+          className="pointer-events-none absolute right-1 top-1 rounded bg-teal-600/90 px-1.5 py-0.5 text-[10px] font-medium leading-none text-white shadow-sm"
         >
-          <ImageOff className="h-5 w-5" aria-hidden="true" />
-        </div>
-      ) : (
-        <img
-          src={src}
-          alt={props.alt ?? ""}
-          className={`${props.className ?? ""} bg-zinc-100`}
-          loading="lazy"
-          decoding="async"
-          onError={() => setFailed(true)}
-        />
-      )}
-      {badge}
+          已缓存
+        </span>
+      ) : null}
     </>
   );
 }

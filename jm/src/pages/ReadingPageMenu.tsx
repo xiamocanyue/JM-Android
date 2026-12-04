@@ -1,4 +1,5 @@
-import { Home, ArrowLeft, X } from "lucide-react";
+import { useId, useRef, useState } from "react";
+import { Home, ArrowLeft, ChevronDown, X } from "lucide-react";
 import { formatChapterTitle, toNavigationId } from "../reading/navigation";
 import type { ChapterNavItem } from "../reading/navigation";
 
@@ -7,18 +8,20 @@ function ChapterNavBar(props: {
   chapterId: string;
   onOpenChapter: (chapterId: string, chapterTitle: string) => void;
 }) {
+  const [directoryOpen, setDirectoryOpen] = useState(false);
+  const directoryId = useId();
   if (props.chapters.length <= 1) return null;
-  const list = [...props.chapters].sort((a, b) => Number(a.sort ?? 0) - Number(b.sort ?? 0));
+  const list = props.chapters;
   const currentId = props.chapterId;
   const curIdx = list.findIndex((c) => toNavigationId(c.id) === currentId);
   const prev = curIdx > 0 ? list[curIdx - 1] : null;
   const next = curIdx >= 0 && curIdx < list.length - 1 ? list[curIdx + 1] : null;
   return (
     <div className="mt-4 w-full">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-2">
         <button
           type="button"
-          className="h-10 flex-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-50"
+          className="h-10 min-w-0 flex-1 truncate rounded-pill border border-zinc-300 px-2 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-50"
           disabled={!prev}
           onClick={() => {
             if (!prev) return;
@@ -29,7 +32,17 @@ function ChapterNavBar(props: {
         </button>
         <button
           type="button"
-          className="h-10 flex-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-50"
+          className="inline-flex h-10 flex-none items-center gap-1 rounded-pill border border-zinc-300 px-2 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50"
+          aria-expanded={directoryOpen}
+          aria-controls={directoryId}
+          onClick={() => setDirectoryOpen((open) => !open)}
+        >
+          目录（共 {list.length} 话）
+          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${directoryOpen ? "rotate-180" : ""}`} />
+        </button>
+        <button
+          type="button"
+          className="h-10 min-w-0 flex-1 truncate rounded-pill border border-zinc-300 px-2 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-50"
           disabled={!next}
           onClick={() => {
             if (!next) return;
@@ -39,6 +52,28 @@ function ChapterNavBar(props: {
           下一话{next ? ` · ${formatChapterTitle(next)}` : ""}
         </button>
       </div>
+      <ul id={directoryId} hidden={!directoryOpen} className="mt-2 max-h-[min(30dvh,14rem)] overflow-y-auto rounded-lg border border-zinc-200 bg-white p-1">
+        {directoryOpen && list.map((chapter) => {
+          const id = toNavigationId(chapter.id);
+          const title = formatChapterTitle(chapter);
+          const selected = id === currentId;
+          return (
+            <li key={id}>
+              <button
+                type="button"
+                aria-current={selected ? "true" : undefined}
+                className={`w-full rounded-md px-3 py-2 text-left text-sm ${selected ? "bg-accent/10 font-semibold text-accent" : "text-zinc-700 hover:bg-zinc-50"}`}
+                onClick={() => {
+                  setDirectoryOpen(false);
+                  props.onOpenChapter(id, title);
+                }}
+              >
+                {title}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
     </div>
   );
 }
@@ -48,6 +83,9 @@ type ReadingPageMenuProps = {
   chapterTitle: string;
   chapters: ChapterNavItem[];
   chapterId: string;
+  page: number;
+  total: number;
+  onPageJump: (page: number) => void;
   onOpenChapter: (chapterId: string, chapterTitle: string) => void;
   onGoHome: () => void;
   onBack: () => void;
@@ -67,9 +105,52 @@ type ReadingPageMenuProps = {
   onContinuousReadingChange: (enabled: boolean) => void;
 };
 
+function PageProgress(props: { page: number; total: number; onJump: (page: number) => void }) {
+  const [draft, setDraft] = useState<number | null>(null);
+  const pointerId = useRef<number | null>(null);
+  const page = draft ?? props.page;
+  const clearDraft = () => {
+    pointerId.current = null;
+    setDraft(null);
+  };
+  return (
+    <label className="mt-3 block text-sm font-medium text-zinc-900">
+      <span className="tabular-nums">第 {page} / {props.total} 页</span>
+      <input
+        type="range"
+        min={1}
+        max={props.total}
+        value={page}
+        aria-label="跳转页码"
+        aria-valuetext={`第 ${page} / ${props.total} 页`}
+        className="mt-1 block w-full touch-none accent-accent"
+        onPointerDown={(event) => {
+          if (!event.isPrimary || event.button !== 0) return;
+          pointerId.current = event.pointerId;
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onChange={(event) => {
+          const target = event.currentTarget.valueAsNumber;
+          if (pointerId.current != null) setDraft(target);
+          else props.onJump(target);
+        }}
+        onPointerUp={(event) => {
+          if (pointerId.current !== event.pointerId) return;
+          const target = event.currentTarget.valueAsNumber;
+          clearDraft();
+          props.onJump(target);
+        }}
+        onPointerCancel={clearDraft}
+        onLostPointerCapture={clearDraft}
+      />
+    </label>
+  );
+}
+
 export default function ReadingPageMenu(props: ReadingPageMenuProps) {
   return (
     <div
+      inert={!props.visible}
       className={[
         "jm-sheet-bottom fixed left-0 right-0 bottom-0 z-50 transition-all duration-200",
         props.visible
@@ -78,7 +159,7 @@ export default function ReadingPageMenu(props: ReadingPageMenuProps) {
       ].join(" ")}
     >
       <div className="mx-auto w-full min-w-0 max-w-[900px]" onClick={(e) => e.stopPropagation()}>
-        <div className="glass relative rounded-2xl p-4">
+        <div className="glass relative max-h-[calc(100dvh-var(--safe-area-top,0px)-var(--safe-area-bottom,0px)-2rem)] overflow-y-auto rounded-2xl p-4">
           <button
             type="button"
             className="absolute right-3 top-3 rounded-full p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-700 sm:hidden"
@@ -123,6 +204,9 @@ export default function ReadingPageMenu(props: ReadingPageMenuProps) {
               </button>
             </div>
           </div>
+          {props.total > 1 ? (
+            <PageProgress key={props.chapterId} page={props.page} total={props.total} onJump={props.onPageJump} />
+          ) : null}
           <ChapterNavBar
             chapters={props.chapters}
             chapterId={props.chapterId}

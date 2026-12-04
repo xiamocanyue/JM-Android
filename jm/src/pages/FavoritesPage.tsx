@@ -1,45 +1,31 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import useSWR from "swr";
-import { CheckSquare, FolderInput, Loader2, Square, Trash2, X } from "lucide-react";
+import { CheckSquare, FolderInput, Loader2, RefreshCw, Square, Trash2, X } from "lucide-react";
 
 import type { Session } from "../auth/session";
 import { isAuthExpiredError } from "../auth/errors";
-import CoverImage from "../components/CoverImage";
+import AlbumFeedFooter from "../components/AlbumFeedFooter";
+import AlbumFeedSkeleton from "../components/AlbumFeedSkeleton";
+import BackToTopButton from "../components/BackToTopButton";
 import Button from "../components/Button";
+import ConfirmDialog from "../components/ConfirmDialog";
+import CoverImage from "../components/CoverImage";
 import ListViewToggle from "../components/ListViewToggle";
-import ShelfTabs from "../components/ShelfTabs";
-import Loading from "../components/Loading";
+import Modal from "../components/Modal";
+import PullRefreshContainer from "../components/PullRefreshContainer";
 import { useToast } from "../components/Toast";
+import VirtualGrid from "../components/VirtualGrid";
 import { getImgBase } from "../config/endpoints";
-import { usePersistedViewMode } from "../hooks/usePersistedViewMode";
-import { getReadProgress } from "../reading/progress";
+import { favoriteFeedRevision, parseAlbumPage, useAlbumFeed, type AlbumEntry, type AlbumFeedSnapshot } from "../hooks/useAlbumFeed";
+import { useLongPress } from "../hooks/useLongPress";
+import { usePersistedViewMode, type ViewMode } from "../hooks/usePersistedViewMode";
+import { getAllReadProgress, type ReadProgress } from "../reading/progress";
 
 type FavoriteSort = "mr" | "mp";
+type Folder = { id: string; name: string };
+type PendingDelete = { folder: Folder } | { item: AlbumEntry };
 
-function aidOf(item: any): string {
-  const raw = item?.id ?? item?.aid;
-  return typeof raw === "string" || typeof raw === "number" ? String(raw) : "";
-}
-
-function titleOf(item: any, index: number): string {
-  if (typeof item?.name === "string") return item.name;
-  if (typeof item?.title === "string") return item.title;
-  if (typeof item?.album_name === "string") return item.album_name;
-  return `收藏 ${index + 1}`;
-}
-
-function authorOf(item: any): string {
-  if (typeof item?.author === "string") return item.author;
-  if (typeof item?.author_name === "string") return item.author_name;
-  return "";
-}
-
-/** Scroll positions, so returning from a comic lands back where you were. */
-const scrollKey = (folderId: string, sort: FavoriteSort, page: number) =>
-  `jm_favorites_scroll:${folderId}:${sort}:${page}`;
-
-export default function FavoritesPage(props: {
+type FavoritesProps = {
   session: Session;
   onAuthExpired: () => void;
   onOpenComic: (aid: string) => void;
@@ -50,173 +36,291 @@ export default function FavoritesPage(props: {
     chapters: Array<{ id: string | number; sort?: string | number; name?: string }>,
     startPage?: number,
   ) => void;
+};
+
+const smallButton = "h-9 shrink-0 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60";
+const favoriteSortOptions = [
+  { value: "mr", label: "按收藏" },
+  { value: "mp", label: "按更新" },
+] as const;
+const favoriteSnapshots = new Map<string, {
+  sessionUid: string;
+  revision: number;
+  feed: AlbumFeedSnapshot;
+  scrollY: number;
+}>();
+const maxFavoriteSnapshots = 10;
+
+function FolderPill(props: {
+  folder: Folder;
+  active: boolean;
+  disabled: boolean;
+  onSelect: () => void;
+  onDelete: () => void;
 }) {
-  const viewKey = "jm_view_favorites";
-  const [viewMode, setViewMode] = usePersistedViewMode(viewKey);
-
-  /**
-   * 当前收藏夹 / 页码 / 排序放在 URL 里。
-   *
-   * 之前它们是组件内部状态，而进入详情页时记录的返回地址只有 `/home/favorites`，
-   * 于是从本子返回就掉回默认收藏夹（页码、排序同样复位）。放进 URL 后返回地址天然带参数。
-   */
-  const [searchParams, setSearchParams] = useSearchParams();
-  const favoriteFolderId = searchParams.get("folder")?.trim() || "0";
-  const favoriteSort: FavoriteSort = searchParams.get("sort") === "mp" ? "mp" : "mr";
-  const parsedPage = Number(searchParams.get("page") ?? "1");
-  const favoritePage = Number.isFinite(parsedPage) && parsedPage > 0 ? Math.floor(parsedPage) : 1;
-
-  const patchParams = useCallback(
-    (patch: { folder?: string; sort?: FavoriteSort; page?: number }) => {
-      const next = new URLSearchParams(searchParams);
-      const folder = patch.folder ?? favoriteFolderId;
-      const sort = patch.sort ?? favoriteSort;
-      const page = patch.page ?? favoritePage;
-      // 只保留非默认值，URL 干净一些
-      if (folder && folder !== "0") next.set("folder", folder);
-      else next.delete("folder");
-      if (sort && sort !== "mr") next.set("sort", sort);
-      else next.delete("sort");
-      if (page > 1) next.set("page", String(page));
-      else next.delete("page");
-      setSearchParams(next, { replace: true });
-    },
-    [favoriteFolderId, favoritePage, favoriteSort, searchParams, setSearchParams],
+  const longPress = useLongPress(props.onDelete, { disabled: props.disabled || props.folder.id === "0" });
+  return (
+    <button
+      {...longPress}
+      type="button"
+      aria-pressed={props.active}
+      disabled={props.disabled}
+      className={`${smallButton} select-none whitespace-nowrap ${props.disabled ? "" : "transition-transform active:scale-[0.98]"} ${props.active ? "border-zinc-900 bg-zinc-900 font-medium text-white hover:bg-zinc-800" : ""}`}
+      onClick={props.onSelect}
+    >
+      {props.folder.name}
+    </button>
   );
+}
+
+function FavoriteItem(props: {
+  item: AlbumEntry;
+  viewMode: ViewMode;
+  batchMode: boolean;
+  picked: boolean;
+  blocked: boolean;
+  progress?: ReadProgress;
+  onSelect: () => void;
+  onOpen: () => void;
+  onRead: () => void;
+  onRemove: () => void;
+}) {
+  const { item, viewMode, batchMode, picked, blocked, progress, onSelect, onOpen, onRead, onRemove } = props;
+  const { aid, title, author } = item;
+  const longPress = useLongPress(onRemove, { disabled: batchMode || blocked });
+  const cover = item.coverUrl || `${getImgBase()}/media/albums/${aid}_3x4.jpg`;
+  const selectedRing = picked ? "ring-2 ring-zinc-900/30" : "";
+  const pressFeedback = batchMode || blocked ? "" : "transition-transform active:scale-[0.98]";
+  const check = picked ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4" />;
+  const coverImage = <CoverImage src={cover} alt={title} aid={aid} className="h-full w-full object-cover" />;
+
+  if (viewMode === "card") {
+    return (
+      <div
+        {...longPress}
+        data-favorite-card={aid}
+        data-favorite-picked={picked ? "1" : "0"}
+        className={`flex h-full min-w-0 select-none flex-col gap-1 rounded-xl ${selectedRing} ${pressFeedback}`}
+        onClick={batchMode && !blocked ? onSelect : undefined}
+      >
+        <button
+          type="button"
+          className="relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-zinc-100"
+          aria-label={batchMode ? `选择 ${title}` : `查看《${title}》详情`}
+          aria-pressed={batchMode ? picked : undefined}
+          disabled={blocked}
+          onClick={batchMode ? undefined : onOpen}
+        >
+          {coverImage}
+          <span className="absolute bottom-2 right-2 rounded-pill bg-black/55 px-2 py-[3px] font-mono text-[10px] text-white">#{aid}</span>
+          {batchMode ? (
+            <span className="absolute left-1 top-1 rounded bg-white/90 p-0.5 text-zinc-900 shadow-sm">{check}</span>
+          ) : null}
+        </button>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <button
+            type="button"
+            className="line-clamp-2 h-9 text-left text-[13px] font-medium leading-snug text-zinc-900 hover:underline"
+            disabled={blocked}
+            onClick={batchMode ? undefined : onOpen}
+          >
+            {title}
+          </button>
+          <div className="truncate text-[11px] text-zinc-500">{author || "—"}</div>
+          {!batchMode ? (
+            <button
+              type="button"
+              className="mt-auto h-8 rounded-lg border border-zinc-200 bg-surface text-xs text-zinc-900 hover:bg-zinc-50"
+              onClick={onRead}
+            >
+              {progress?.chapterId ? "继续阅读" : "阅读"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      {...longPress}
+      data-favorite-row={aid}
+      data-favorite-picked={picked ? "1" : "0"}
+      className={`flex min-w-0 select-none items-center gap-3 overflow-hidden rounded-md border border-zinc-200 bg-surface px-3 py-2 ${selectedRing} ${pressFeedback}`}
+      onClick={batchMode && !blocked ? onSelect : undefined}
+    >
+      {batchMode ? (
+        <button
+          type="button"
+          className="flex-none p-2 text-zinc-700"
+          aria-label={`选择 ${title}`}
+          aria-pressed={picked}
+          disabled={blocked}
+        >
+          {check}
+        </button>
+      ) : null}
+      <div className="relative h-16 w-12 flex-none overflow-hidden rounded bg-zinc-100">{coverImage}</div>
+      <div className="min-w-0 flex-1">
+        <button
+          type="button"
+          className="line-clamp-2 w-full text-left text-sm font-medium text-zinc-900 hover:underline"
+          disabled={blocked}
+          onClick={batchMode ? undefined : onOpen}
+        >
+          {title}
+        </button>
+        <div className="truncate text-xs text-zinc-600">{author ? `${author} · ` : ""}#{aid}</div>
+      </div>
+      {!batchMode ? (
+        <button
+          type="button"
+          className="h-8 flex-none whitespace-nowrap rounded-md border border-zinc-200 bg-white px-2 text-sm text-zinc-900 hover:bg-zinc-50"
+          onClick={onRead}
+        >
+          {progress?.chapterId ? "继续阅读" : "阅读"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+export default function FavoritesPage(props: FavoritesProps) {
+  const [params, setParams] = useSearchParams();
+  const sessionUid = `${String(props.session.user.uid)}:${props.session.savedAt}`;
+  const folderCache = useRef<{ sessionUid: string; folders: Folder[] } | null>(null);
+  const folder = params.get("folder")?.trim() || "0";
+  const sort = params.get("sort") === "mp" ? "mp" : "mr";
+  const feedKey = `${folder}:${sort}`;
+
+  const updateScope = (nextFolder: string, nextSort: FavoriteSort) => {
+    if (nextFolder === folder && nextSort === sort) return;
+    const next = new URLSearchParams(params);
+    if (nextFolder === "0") next.delete("folder");
+    else next.set("folder", nextFolder);
+    if (nextSort === "mr") next.delete("sort");
+    else next.set("sort", nextSort);
+    next.delete("page");
+    setParams(next, { replace: true });
+  };
+
+  return (
+    <FavoriteFolder
+      key={`${sessionUid}:${feedKey}`}
+      {...props}
+      sessionUid={sessionUid}
+      feedKey={feedKey}
+      folderCache={folderCache}
+      favoriteFolderId={folder}
+      favoriteSort={sort}
+      updateScope={updateScope}
+    />
+  );
+}
+
+function FavoriteFolder(props: FavoritesProps & {
+  sessionUid: string;
+  feedKey: string;
+  folderCache: { current: { sessionUid: string; folders: Folder[] } | null };
+  favoriteFolderId: string;
+  favoriteSort: FavoriteSort;
+  updateScope: (folder: string, sort: FavoriteSort) => void;
+}) {
+  const { session, sessionUid, favoriteFolderId, favoriteSort, feedKey } = props;
+  const [viewMode, setViewMode] = usePersistedViewMode("jm_view_favorites");
+  const readProgress = useMemo(() => new Map(
+    getAllReadProgress().filter((item) => item.source === "jm").map((item) => [item.aid, item]),
+  ), []);
+  const [position] = useState(() => {
+    const saved = favoriteSnapshots.get(feedKey);
+    return saved?.sessionUid === sessionUid && saved.revision === favoriteFeedRevision.current ? saved : undefined;
+  });
+  const fetchPage = useCallback(async (page: number) => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return parseAlbumPage(await invoke("api_favorites", {
+      page: String(page), sort: favoriteSort, folderId: favoriteFolderId, cookies: session.cookies,
+    }), "收藏");
+  }, [favoriteFolderId, favoriteSort, session.cookies]);
+  const { feed, busy, failure, refresh, loadMore, retry, remove, reloadFolders } =
+    useAlbumFeed(fetchPage, props.onAuthExpired, position?.feed);
+  const favorites = feed.buffer.slice(0, feed.limit);
+  const favoriteFolders = feed.folders ?? (props.folderCache.current?.sessionUid === sessionUid ? props.folderCache.current.folders : []);
+  const latestFeed = useRef({ feed, revision: favoriteFeedRevision.current });
+  const scrollY = useRef(position?.scrollY ?? 0);
+
+  const savePosition = useCallback(() => {
+    const { feed, revision } = latestFeed.current;
+    if (revision !== favoriteFeedRevision.current) return;
+
+    // Refreshes which finish with an empty list must also discard the previous snapshot.
+    favoriteSnapshots.delete(feedKey);
+    if (feed.buffer.length === 0) return;
+    favoriteSnapshots.set(feedKey, { sessionUid, revision, feed, scrollY: scrollY.current });
+    if (favoriteSnapshots.size > maxFavoriteSnapshots) {
+      const oldest = favoriteSnapshots.keys().next().value;
+      if (oldest !== undefined) favoriteSnapshots.delete(oldest);
+    }
+  }, [feedKey, sessionUid]);
+
+  useLayoutEffect(() => {
+    if (feed.folders) props.folderCache.current = { sessionUid, folders: feed.folders };
+  }, [feed.folders, props.folderCache, sessionUid]);
+
+  useLayoutEffect(() => {
+    latestFeed.current = { feed, revision: favoriteFeedRevision.current };
+    savePosition();
+  }, [feed, savePosition]);
+
+  useLayoutEffect(() => {
+    const top = position?.scrollY ?? 0;
+    const trackScroll = () => { scrollY.current = window.scrollY; };
+    const restore = () => {
+      window.scrollTo({ top, behavior: "instant" });
+      trackScroll();
+    };
+    restore();
+    const frame = top > 0 ? window.requestAnimationFrame(restore) : 0;
+    window.addEventListener("scroll", trackScroll, { passive: true });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", trackScroll);
+      savePosition();
+    };
+  }, [position, savePosition]);
+
+  const rememberPosition = () => {
+    scrollY.current = window.scrollY;
+    savePosition();
+  };
+
+  const changeScope = (folder: string, sort: FavoriteSort) => {
+    if (folder === favoriteFolderId && sort === favoriteSort) return;
+    rememberPosition();
+    props.updateScope(folder, sort);
+  };
 
   const [actionError, setActionError] = useState("");
+  const [creating, setCreating] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
-  const [toggleLoadingMap, setToggleLoadingMap] = useState<Record<string, boolean>>({});
+  const [createError, setCreateError] = useState("");
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   const [batchMode, setBatchMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [batchBusy, setBatchBusy] = useState(false);
-  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; failed: number } | null>(
-    null,
-  );
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; failed: number } | null>(null);
   const [batchError, setBatchError] = useState("");
   const [movePanelOpen, setMovePanelOpen] = useState(false);
   const [selectAllBusy, setSelectAllBusy] = useState(false);
   const { showToast } = useToast();
 
-  const {
-    data: favoriteData,
-    error: favoriteError,
-    isValidating,
-    mutate,
-  } = useSWR(
-    ["favorites", favoritePage, favoriteSort, favoriteFolderId, props.session.cookies],
-    async ([, page, sort, folderId, cookies]) => {
-      const { invoke } = await import("@tauri-apps/api/core");
-      return invoke<any>("api_favorites", {
-        page: String(page),
-        sort,
-        folderId,
-        cookies,
-      });
-    },
-    {
-      keepPreviousData: true,
-      revalidateOnFocus: false,
-      onError: (err) => {
-        if (isAuthExpiredError(err)) {
-          props.onAuthExpired();
-        }
-      },
-    },
-  );
-
-  const favoriteErrorText =
-    favoriteError && !isAuthExpiredError(favoriteError)
-      ? favoriteError instanceof Error
-        ? favoriteError.message
-        : String(favoriteError)
-      : "";
-  const favoriteLoading = isValidating && !favoriteData;
-
-  const favoriteList: any[] = Array.isArray(favoriteData?.list) ? favoriteData.list : [];
-  const pageAids = useMemo(
-    () => favoriteList.map((item) => aidOf(item)).filter((aid) => aid && aid !== "-1"),
-    [favoriteList],
-  );
-
-  // 从详情页返回时把滚动位置放回去（列表通常能立刻从 SWR 缓存渲染出来）
-  const scrollRestoredRef = useRef(false);
-  useEffect(() => {
-    scrollRestoredRef.current = false;
-  }, [favoriteFolderId, favoriteSort, favoritePage]);
-  useEffect(() => {
-    if (scrollRestoredRef.current || !favoriteData) return;
-    scrollRestoredRef.current = true;
-    let saved = 0;
-    try {
-      saved = Number(sessionStorage.getItem(scrollKey(favoriteFolderId, favoriteSort, favoritePage)) ?? "0");
-    } catch {
-      saved = 0;
-    }
-    if (saved > 0) window.scrollTo({ top: saved });
-  }, [favoriteData, favoriteFolderId, favoritePage, favoriteSort]);
-  /**
-   * Persist the scroll position while it happens, not in the unmount cleanup:
-   * Android may kill the WebView without ever running that cleanup, and by the
-   * time the cleanup runs `window.scrollY` already belongs to the next page.
-   * `pagehide` covers the ordinary "closed the app" case.
-   */
-  useEffect(() => {
-    let lastWrite = 0;
-    const writeScroll = () => {
-      try {
-        if (window.scrollY > 0) {
-          sessionStorage.setItem(
-            scrollKey(favoriteFolderId, favoriteSort, favoritePage),
-            String(Math.round(window.scrollY)),
-          );
-        }
-      } catch {
-        // ignore
-      }
-    };
-    const save = () => {
-      const now = Date.now();
-      // `sessionStorage` is synchronous; writing on every scroll frame is
-      // visible as jank on a long list.
-      if (now - lastWrite < 250) return;
-      lastWrite = now;
-      writeScroll();
-    };
-    const onPageHide = () => writeScroll();
-    window.addEventListener("scroll", save, { passive: true });
-    window.addEventListener("pagehide", onPageHide);
-    return () => {
-      writeScroll();
-      window.removeEventListener("scroll", save);
-      window.removeEventListener("pagehide", onPageHide);
-    };
-  }, [favoriteFolderId, favoritePage, favoriteSort]);
-
-  const toggleFavorite = async (aid: string) => {
-    if (!aid) return;
-    setToggleLoadingMap((prev) => ({ ...prev, [aid]: true }));
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("api_favorite_toggle", { aid, cookies: props.session.cookies });
-      await mutate();
-      showToast({ ok: true, text: "已取消收藏" });
-    } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      const msg = e instanceof Error ? e.message : String(e);
-      showToast({ ok: false, text: `取消收藏失败：${msg}` });
-    } finally {
-      setToggleLoadingMap((prev) => ({ ...prev, [aid]: false }));
-    }
-  };
+  const batchLocked = batchBusy || selectAllBusy;
+  const modalOpen = creating || !!pendingDelete;
 
   const formatChapterTitle = (c: { id: string | number; sort?: string | number; name?: string }) =>
     `第${c.sort ?? "?"}话${c.name ? `：${c.name}` : ""}`;
 
-  const openReaderFromAid = async (aid: string, progress: ReturnType<typeof getReadProgress>) => {
+  const openReaderFromAid = async (aid: string, progress?: ReadProgress) => {
     setActionError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -245,316 +349,286 @@ export default function FavoritesPage(props: {
       const chapterId = String(chosen.id ?? aid);
       const chapterTitle = formatChapterTitle(chosen);
       const startPage = target ? progress?.pageIndex ?? 1 : 1;
+      rememberPosition();
       props.onOpenReader(aid, chapterId, chapterTitle, chapters, startPage);
     } catch (e) {
+      if (isAuthExpiredError(e)) {
+        props.onAuthExpired();
+        return;
+      }
       const msg = e instanceof Error ? e.message : String(e);
       setActionError(msg);
     }
+  };
+
+
+  const closeCreate = () => {
+    setCreating(false);
+    setNewFolderName("");
+    setCreateError("");
   };
 
   const addFolder = async () => {
     const name = newFolderName.trim();
-    if (!name) return;
-    setActionError("");
+    if (!name || dialogBusy) return;
+    setDialogBusy(true);
+    setCreateError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("api_favorite_folder_add", { name, cookies: props.session.cookies });
-      setNewFolderName("");
-      await mutate();
+      await invoke("api_favorite_folder_add", { name, cookies: session.cookies });
+      favoriteFeedRevision.current += 1;
+      closeCreate();
+      showToast({ ok: true, text: "已新建收藏夹" });
+      await reloadFolders();
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
+      if (isAuthExpiredError(e)) props.onAuthExpired();
+      else {
+        const message = e instanceof Error ? e.message : String(e);
+        setCreateError(message);
+        showToast({ ok: false, text: message });
       }
-      const msg = e instanceof Error ? e.message : String(e);
-      setActionError(msg);
+    } finally {
+      setDialogBusy(false);
     }
   };
 
-  const delFolder = async (folderId: string) => {
-    if (!folderId || folderId === "0") return;
-    setActionError("");
+  const confirmDelete = async () => {
+    if (!pendingDelete || dialogBusy) return;
+    setDialogBusy(true);
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("api_favorite_folder_del", {
-        folderId,
-        cookies: props.session.cookies,
-      });
-      patchParams({ folder: "0", page: 1 });
-      await mutate();
-    } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
+      if ("folder" in pendingDelete) {
+        const { id } = pendingDelete.folder;
+        await invoke("api_favorite_folder_del", { folderId: id, cookies: session.cookies });
+        favoriteFeedRevision.current += 1;
+        setPendingDelete(null);
+        props.folderCache.current = { sessionUid, folders: favoriteFolders.filter((folder) => folder.id !== id) };
+        if (id === favoriteFolderId) props.updateScope("0", favoriteSort);
+        else await reloadFolders();
+      } else {
+        const { aid } = pendingDelete.item;
+        await invoke("api_favorite_toggle", { aid, cookies: session.cookies });
+        favoriteFeedRevision.current += 1;
+        remove(new Set([aid]));
+        setPendingDelete(null);
+        showToast({ ok: true, text: "已取消收藏" });
       }
-      const msg = e instanceof Error ? e.message : String(e);
-      setActionError(msg);
+    } catch (e) {
+      if (isAuthExpiredError(e)) props.onAuthExpired();
+      else showToast({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setDialogBusy(false);
     }
   };
 
-  const favoriteFolders: Array<{ name: string; id: string }> = [];
-  try {
-    const folderList = favoriteData?.folder_list;
-    if (Array.isArray(folderList)) {
-      for (const f of folderList) {
-        const name = typeof f?.name === "string" ? f.name : "";
-        const id = typeof f?.FID === "string" || typeof f?.FID === "number" ? String(f.FID) : "";
-        if (name && id) favoriteFolders.push({ name, id });
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  const header = useMemo(() => {
-    if (!favoriteData) return "";
-    try {
-      const total = favoriteData?.total;
-      if (total != null) return `第 ${favoritePage} 页 · 共 ${String(total)} 条`;
-    } catch {
-      // ignore
-    }
-    return `第 ${favoritePage} 页`;
-  }, [favoriteData, favoritePage]);
-
-  // ---------------------------------------------------------------- 批量整理
-
-  const exitBatch = useCallback(() => {
+  const exitBatch = () => {
     setBatchMode(false);
     setSelected(new Set());
     setBatchProgress(null);
     setBatchError("");
     setMovePanelOpen(false);
-  }, []);
+  };
 
-  const toggleSelect = useCallback((aid: string) => {
-    if (!aid) return;
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(aid)) next.delete(aid);
+  const loadedAids = favorites.map((item) => item.aid);
+  const selectedCount = selected.size;
+  const allLoadedSelected = loadedAids.length > 0 && loadedAids.every((aid) => selected.has(aid));
+
+  const toggleSelect = (aid: string) => setSelected((prev) => {
+    const next = new Set(prev);
+    if (!next.delete(aid)) next.add(aid);
+    return next;
+  });
+
+  const toggleLoaded = () => setSelected((prev) => {
+    const next = new Set(prev);
+    for (const aid of loadedAids) {
+      if (allLoadedSelected) next.delete(aid);
       else next.add(aid);
-      return next;
-    });
-  }, []);
+    }
+    return next;
+  });
 
-  const selectPage = useCallback(() => {
-    setSelected((prev) => new Set([...prev, ...pageAids]));
-  }, [pageAids]);
+  const invertLoaded = () => setSelected((prev) => {
+    const next = new Set(prev);
+    for (const aid of loadedAids) {
+      if (!next.delete(aid)) next.add(aid);
+    }
+    return next;
+  });
 
-  const invertPage = useCallback(() => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      for (const aid of pageAids) {
-        if (next.has(aid)) next.delete(aid);
-        else next.add(aid);
-      }
-      return next;
-    });
-  }, [pageAids]);
-
-  /** 全选该收藏夹的所有页（逐页拉取，避免只选中当前页）。 */
-  const selectWholeFolder = useCallback(async () => {
+  const selectWholeFolder = async () => {
     setSelectAllBusy(true);
     setBatchError("");
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const acc = new Set<string>(selected);
-      let total = Number.POSITIVE_INFINITY;
-      const MAX_PAGES = 100;
-      for (let page = 1; page <= MAX_PAGES; page += 1) {
-        const data = await invoke<any>("api_favorites", {
-          page: String(page),
-          sort: favoriteSort,
-          folderId: favoriteFolderId,
-          cookies: props.session.cookies,
-        });
-        const list: any[] = Array.isArray(data?.list) ? data.list : [];
-        for (const item of list) {
-          const aid = aidOf(item);
-          if (aid && aid !== "-1") acc.add(aid);
-        }
-        const rawTotal = Number(data?.total);
-        if (Number.isFinite(rawTotal)) total = rawTotal;
-        if (list.length === 0 || acc.size >= total) break;
+      const aids = new Set<string>();
+      let received = 0;
+      let lastPageKey = "";
+      let total: number | null = null;
+      for (let page = 1; ; page += 1) {
+        const data = await fetchPage(page);
+        for (const item of data.items) aids.add(item.aid);
+        received += data.count;
+        total = data.total ?? total;
+        const pageKey = data.items.map((item) => item.aid).join(",");
+        if (!data.count || (total === null ? pageKey === lastPageKey : received >= total)) break;
+        lastPageKey = pageKey;
       }
-      setSelected(acc);
+      setSelected(aids);
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      setBatchError(e instanceof Error ? e.message : String(e));
+      if (isAuthExpiredError(e)) props.onAuthExpired();
+      else setBatchError(e instanceof Error ? e.message : String(e));
     } finally {
       setSelectAllBusy(false);
     }
-  }, [favoriteFolderId, favoriteSort, props, selected]);
+  };
 
-  /** 批量执行：两个动作共用一套进度与失败汇总。 */
-  const runBatch = useCallback(
-    async (verb: string, action: (aid: string) => Promise<unknown>) => {
-      const aids = Array.from(selected);
-      if (!aids.length) return;
-      setBatchBusy(true);
-      setBatchError("");
-      setBatchProgress({ done: 0, total: aids.length, failed: 0 });
-      const failureDetails: string[] = [];
-      let failed = 0;
-      let done = 0;
-      try {
-        for (const aid of aids) {
-          try {
-            await action(aid);
-          } catch (e) {
-            if (isAuthExpiredError(e)) {
-              props.onAuthExpired();
-              return;
-            }
-            failed += 1;
-            // 只留前几条明细，但计数照实累计
-            if (failureDetails.length < 3) {
-              failureDetails.push(`${aid}：${e instanceof Error ? e.message : String(e)}`);
-            }
-          } finally {
-            done += 1;
-            setBatchProgress({ done, total: aids.length, failed });
+  const runBatch = async (verb: string, action: (aid: string) => Promise<unknown>, removesItems: boolean) => {
+    const aids = [...selected];
+    if (!aids.length || batchLocked) return;
+    setBatchBusy(true);
+    setBatchError("");
+    const failed = new Set<string>();
+    const failureDetails: string[] = [];
+    setBatchProgress({ done: 0, total: aids.length, failed: 0 });
+    try {
+      for (const [index, aid] of aids.entries()) {
+        try {
+          await action(aid);
+          favoriteFeedRevision.current += 1;
+        } catch (e) {
+          if (isAuthExpiredError(e)) {
+            props.onAuthExpired();
+            return;
+          }
+          failed.add(aid);
+          if (failureDetails.length < 3) {
+            failureDetails.push(`${aid}：${e instanceof Error ? e.message : String(e)}`);
           }
         }
-      } finally {
-        setBatchBusy(false);
+        setBatchProgress({ done: index + 1, total: aids.length, failed: failed.size });
       }
-      setSelected(new Set());
+      setSelected(failed);
       setMovePanelOpen(false);
-      await mutate();
-      showToast({
-        ok: failed === 0,
-        text:
-          failed === 0
-            ? `${verb}完成（${aids.length} 个）`
-            : `${verb}完成：${aids.length - failed} 个成功，${failed} 个失败`,
-      });
-      if (failed) {
-        setBatchError(`失败 ${failed} 个：${failureDetails.join("；")}${failed > failureDetails.length ? " …" : ""}`);
+      if (failed.size < aids.length) {
+        if (removesItems) remove(new Set(aids.filter((aid) => !failed.has(aid))));
+        await refreshList();
       }
-    },
-    [mutate, props, selected, showToast],
-  );
+      showToast({
+        ok: failed.size === 0,
+        text: `${verb}完成（成功 ${aids.length - failed.size} 个，失败 ${failed.size} 个）`,
+      });
+      if (failed.size) {
+        setBatchError(`失败 ${failed.size} 个：${failureDetails.join("；")}${failed.size > failureDetails.length ? " …" : ""}`);
+      }
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
-  const batchMove = useCallback(
-    async (folderId: string, folderName: string) => {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await runBatch(`移动到「${folderName}」`, (aid) =>
-        invoke("api_favorite_folder_move", { aid, folderId, cookies: props.session.cookies }),
-      );
-    },
-    [props.session.cookies, runBatch],
-  );
-
-  const batchUnfavorite = useCallback(async () => {
+  const batchMove = async (folderId: string, folderName: string) => {
     const { invoke } = await import("@tauri-apps/api/core");
-    await runBatch("取消收藏", (aid) =>
-      invoke("api_favorite_toggle", { aid, cookies: props.session.cookies }),
+    await runBatch(
+      `移动到「${folderName}」`,
+      (aid) => invoke("api_favorite_folder_move", { aid, folderId, cookies: session.cookies }),
+      favoriteFolderId !== "0",
     );
-  }, [props.session.cookies, runBatch]);
+  };
 
-  const selectedCount = selected.size;
-  const allPageSelected = pageAids.length > 0 && pageAids.every((aid) => selected.has(aid));
+  const batchUnfavorite = async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await runBatch("取消收藏", (aid) => invoke("api_favorite_toggle", { aid, cookies: session.cookies }), true);
+  };
+
+  const refreshList = () => {
+    setActionError("");
+    window.scrollTo({ top: 0, behavior: "instant" });
+    scrollY.current = window.scrollY;
+    return refresh();
+  };
+
+  const deleteFolder = pendingDelete && "folder" in pendingDelete ? pendingDelete.folder : null;
 
   return (
-    <div className="flex min-w-0 flex-col gap-3">
-      <ShelfTabs />
+    <PullRefreshContainer onRefresh={refreshList} disabled={batchMode || modalOpen || dialogBusy} className="flex min-w-0 flex-col gap-3">
       <div className="font-mono text-[11px] tracking-wide text-zinc-500">
-        在线收藏 · {header}
+        在线收藏 · 已加载 {favorites.length}{feed.total === null ? " 条" : ` / 共 ${feed.total} 条`}
+        {!batchMode ? <span className="ml-2 font-sans tracking-normal">长按卡片或收藏夹可管理</span> : null}
       </div>
 
-      <div className="min-w-0 overflow-hidden rounded-lg border border-zinc-200 bg-white p-4 shadow-sm">
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <div className="text-sm font-medium text-zinc-900">列表</div>
+      <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-zinc-200 bg-surface p-3 shadow-sm">
+        <div className="flex min-w-0 gap-2 overflow-x-auto pb-1" aria-label="收藏夹">
+          {[{ id: "0", name: "默认" }, ...favoriteFolders].map((folder) => (
+            <FolderPill
+              key={folder.id}
+              folder={folder}
+              active={folder.id === favoriteFolderId}
+              disabled={batchMode || dialogBusy}
+              onSelect={() => changeScope(folder.id, favoriteSort)}
+              onDelete={() => setPendingDelete({ folder })}
+            />
+          ))}
+          <button type="button" className={smallButton} onClick={() => setCreating(true)} disabled={batchLocked || dialogBusy}>
+            + 新建
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex gap-1.5" role="group" aria-label="收藏排序">
+            {favoriteSortOptions.map(({ value, label }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={favoriteSort === value}
+                className={`h-[30px] rounded-pill border px-3 text-xs font-medium transition-colors disabled:opacity-60 ${favoriteSort === value
+                  ? "border-zinc-900 bg-zinc-900 text-white"
+                  : "border-zinc-300 text-zinc-600 hover:text-zinc-900"}`}
+                onClick={() => changeScope(favoriteFolderId, value)}
+                disabled={batchMode || dialogBusy}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
-            className={[
-              "inline-flex h-8 items-center gap-1 rounded-md border px-3 text-sm",
-              batchMode
-                ? "border-zinc-900 bg-zinc-900 font-medium text-white hover:bg-zinc-800"
-                : "border-zinc-200 bg-white text-zinc-900 hover:bg-zinc-50",
-            ].join(" ")}
+            className={`${smallButton} inline-flex items-center gap-1`}
             data-batch-toggle
+            disabled={batchLocked || dialogBusy}
             onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
           >
             {batchMode ? <X className="h-3.5 w-3.5" /> : <CheckSquare className="h-3.5 w-3.5" />}
             {batchMode ? "退出批量" : "批量整理"}
           </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            className="h-9 rounded-md border border-zinc-200 bg-white px-2 text-sm"
-            value={favoriteSort}
-            onChange={(e) => patchParams({ sort: e.currentTarget.value as FavoriteSort, page: 1 })}
-            disabled={batchMode}
+          <button
+            type="button"
+            aria-label="刷新收藏"
+            title="刷新收藏"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-pill border border-zinc-200 bg-surface text-zinc-500 hover:text-zinc-900 disabled:opacity-60"
+            onClick={() => void refreshList()}
+            disabled={busy || batchMode || dialogBusy}
           >
-            <option value="mr">按收藏时间</option>
-            <option value="mp">按更新时间</option>
-          </select>
-          <select
-            className="h-9 min-w-[140px] rounded-md border border-zinc-200 bg-white px-2 text-sm"
-            value={favoriteFolderId}
-            onChange={(e) => patchParams({ folder: e.currentTarget.value, page: 1 })}
-            disabled={batchMode}
-          >
-            <option value="0">默认文件夹</option>
-            {favoriteFolders.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.name}
-              </option>
-            ))}
-          </select>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-              onClick={() => patchParams({ page: Math.max(1, favoritePage - 1) })}
-              disabled={favoriteLoading || favoritePage <= 1}
-            >
-              上一页
-            </button>
-            <button
-              type="button"
-              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-              onClick={() => patchParams({ page: favoritePage + 1 })}
-              disabled={favoriteLoading}
-            >
-              下一页
-            </button>
-            <button
-              type="button"
-              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-              onClick={() => void mutate()}
-              disabled={favoriteLoading}
-            >
-              刷新
-            </button>
-          </div>
+            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
+          </button>
           <ListViewToggle value={viewMode} onChange={setViewMode} />
         </div>
 
         {batchMode ? (
-          <div className="mt-3 rounded-md border border-zinc-900/20 bg-zinc-50 p-3" data-batch-bar>
+          <div className="rounded-md border border-zinc-900/20 bg-zinc-50 p-3" data-batch-bar>
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <span className="font-medium text-zinc-900">已选 {selectedCount} 个</span>
               <button
                 type="button"
                 className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs hover:bg-zinc-50 disabled:opacity-60"
-                onClick={allPageSelected ? () => setSelected(new Set()) : selectPage}
-                disabled={batchBusy || pageAids.length === 0}
+                onClick={toggleLoaded}
+                disabled={batchLocked || loadedAids.length === 0}
               >
-                {allPageSelected ? "取消本页" : "全选本页"}
+                {allLoadedSelected ? "取消已加载" : "全选已加载"}
               </button>
               <button
                 type="button"
                 className="inline-flex h-8 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-xs hover:bg-zinc-50 disabled:opacity-60"
                 onClick={() => void selectWholeFolder()}
-                disabled={batchBusy || selectAllBusy}
+                disabled={batchLocked}
               >
                 {selectAllBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                 全选该收藏夹（所有页）
@@ -562,16 +636,16 @@ export default function FavoritesPage(props: {
               <button
                 type="button"
                 className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs hover:bg-zinc-50 disabled:opacity-60"
-                onClick={invertPage}
-                disabled={batchBusy || pageAids.length === 0}
+                onClick={invertLoaded}
+                disabled={batchLocked || loadedAids.length === 0}
               >
-                反选本页
+                反选已加载
               </button>
               <button
                 type="button"
                 className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs hover:bg-zinc-50 disabled:opacity-60"
                 onClick={() => setSelected(new Set())}
-                disabled={batchBusy || selectedCount === 0}
+                disabled={batchLocked || selectedCount === 0}
               >
                 清空选择
               </button>
@@ -583,7 +657,7 @@ export default function FavoritesPage(props: {
                 data-batch-move
                 className="inline-flex h-9 items-center gap-1 rounded-pill bg-zinc-900 px-3.5 text-[13px] font-medium text-white hover:bg-zinc-800 disabled:opacity-60"
                 onClick={() => setMovePanelOpen((v) => !v)}
-                disabled={batchBusy || selectedCount === 0}
+                disabled={batchLocked || selectedCount === 0}
               >
                 <FolderInput className="h-4 w-4" />
                 移动到收藏夹
@@ -593,7 +667,7 @@ export default function FavoritesPage(props: {
                 data-batch-unfavorite
                 className="inline-flex h-9 items-center gap-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] text-red-600 hover:bg-zinc-50 disabled:opacity-60"
                 onClick={() => void batchUnfavorite()}
-                disabled={batchBusy || selectedCount === 0}
+                disabled={batchLocked || selectedCount === 0}
               >
                 <Trash2 className="h-4 w-4" />
                 取消收藏
@@ -622,7 +696,7 @@ export default function FavoritesPage(props: {
                       className="inline-flex h-8 items-center gap-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
                       data-batch-move-target={folder.id}
                       onClick={() => void batchMove(folder.id, folder.name)}
-                      disabled={batchBusy || folder.id === favoriteFolderId}
+                      disabled={batchLocked || folder.id === favoriteFolderId}
                       title={folder.id === favoriteFolderId ? "已经在这个收藏夹里" : undefined}
                     >
                       {folder.name}
@@ -632,22 +706,9 @@ export default function FavoritesPage(props: {
                     </button>
                   ))}
                 </div>
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <input
-                    className="h-8 min-w-[160px] flex-1 rounded-pill border border-zinc-300 px-3.5 text-[13px]"
-                    placeholder="新建收藏夹名称"
-                    value={newFolderName}
-                    onChange={(e) => setNewFolderName(e.currentTarget.value)}
-                  />
-                  <button
-                    type="button"
-                    className="h-8 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
-                    onClick={() => void addFolder()}
-                    disabled={!newFolderName.trim() || batchBusy}
-                  >
-                    新建
-                  </button>
-                </div>
+                <button type="button" className={smallButton} onClick={() => setCreating(true)} disabled={batchLocked || dialogBusy}>
+                  + 新建
+                </button>
               </div>
             ) : null}
 
@@ -657,188 +718,84 @@ export default function FavoritesPage(props: {
               </div>
             ) : null}
           </div>
-        ) : (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <input
-              className="h-9 flex-1 rounded-pill border border-zinc-300 px-3.5 text-[13px]"
-              placeholder="新建收藏文件夹名称"
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.currentTarget.value)}
-            />
-            <button
-              type="button"
-              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-              onClick={() => void addFolder()}
-              disabled={!newFolderName.trim() || favoriteLoading}
-            >
-              新建
-            </button>
-            <button
-              type="button"
-              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] text-red-600 hover:bg-zinc-50"
-              onClick={() => void delFolder(favoriteFolderId)}
-              disabled={favoriteFolderId === "0" || favoriteLoading}
-            >
-              删除当前文件夹
-            </button>
-          </div>
-        )}
-
-        {favoriteErrorText || actionError ? (
-          <div className="mt-3 rounded-md border border-zinc-200 bg-white p-2 text-sm text-red-600">
-            {favoriteErrorText || actionError}
-          </div>
         ) : null}
 
-        {favoriteLoading ? (
-          <Loading />
-        ) : (
-          <div className="mt-3 text-sm text-zinc-600">当前页 {favoriteList.length} 条</div>
-        )}
-
-        {viewMode === "card" ? (
-          <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-3">
-            {favoriteList.map((item, idx) => {
-              const aid = aidOf(item);
-              const title = titleOf(item, idx);
-              const author = authorOf(item);
-              const progress = aid ? getReadProgress("jm", aid) : null;
-              const cover = aid ? `${getImgBase()}/media/albums/${aid}_3x4.jpg` : "";
-              const picked = Boolean(aid) && selected.has(aid);
-              return (
-                <div
-                  key={`${aid}-${idx}`}
-                  data-favorite-card={aid}
-                  data-favorite-picked={picked ? "1" : "0"}
-                  className={[
-                    "flex h-full flex-col overflow-hidden rounded-md border bg-white",
-                    picked ? "border-zinc-900 ring-2 ring-zinc-900/20" : "border-zinc-200",
-                  ].join(" ")}
-                >
-                  <button
-                    type="button"
-                    className="relative aspect-[3/4] w-full overflow-hidden bg-zinc-100"
-                    onClick={() => (batchMode ? toggleSelect(aid) : aid && props.onOpenComic(aid))}
-                    disabled={!aid}
-                  >
-                    <CoverImage src={cover} alt={title} aid={aid} className="h-full w-full object-cover" />
-                    {batchMode ? (
-                      <span className="absolute left-1 top-1 rounded bg-white/90 p-0.5 text-zinc-900 shadow-sm">
-                        {picked ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4" />}
-                      </span>
-                    ) : null}
-                  </button>
-                  <div className="flex flex-1 flex-col gap-1 p-2">
-                    <button
-                      type="button"
-                      className="line-clamp-2 text-left text-sm font-medium text-zinc-900 hover:underline"
-                      onClick={() => (batchMode ? toggleSelect(aid) : aid && props.onOpenComic(aid))}
-                      disabled={!aid}
-                    >
-                      {title}
-                    </button>
-                    <div className="truncate text-xs text-zinc-600">
-                      {author ? `${author}` : "—"}
-                    </div>
-                    <div className="truncate text-xs text-zinc-500">#{aid || "—"}</div>
-                    {batchMode ? null : (
-                      <div className="mt-auto flex items-center gap-2">
-                        <button
-                          type="button"
-                          className="h-7 flex-1 rounded-md border border-zinc-200 bg-white text-xs text-zinc-900 hover:bg-zinc-50"
-                          onClick={() => aid && openReaderFromAid(aid, progress)}
-                          disabled={!aid || favoriteLoading}
-                        >
-                          {progress?.chapterId ? "继续阅读" : "阅读"}
-                        </button>
-                        <Button
-                          className="h-7 flex-1 rounded-md border border-zinc-200 bg-white text-xs text-red-600 hover:bg-zinc-50"
-                          onClick={() => aid && toggleFavorite(aid)}
-                          disabled={!aid || favoriteLoading}
-                          loading={!!toggleLoadingMap[aid]}
-                        >
-                          取消收藏
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="mt-3 flex min-w-0 flex-col gap-2">
-            {favoriteList.map((item, idx) => {
-              const aid = aidOf(item);
-              const title = titleOf(item, idx);
-              const author = authorOf(item);
-              const progress = aid ? getReadProgress("jm", aid) : null;
-              const cover = aid ? `${getImgBase()}/media/albums/${aid}_3x4.jpg` : "";
-              const picked = Boolean(aid) && selected.has(aid);
-              return (
-                <div
-                  key={`${aid}-${idx}`}
-                  data-favorite-row={aid}
-                  data-favorite-picked={picked ? "1" : "0"}
-                  className={[
-                    "flex min-w-0 items-center gap-3 overflow-hidden rounded-md border bg-white px-3 py-2",
-                    picked ? "border-zinc-900 ring-2 ring-zinc-900/20" : "border-zinc-200",
-                  ].join(" ")}
-                >
-                  {batchMode ? (
-                    <button
-                      type="button"
-                      className="flex-none p-2 text-zinc-700"
-                      aria-label={`选择 ${title}`}
-                      onClick={() => toggleSelect(aid)}
-                      disabled={!aid}
-                    >
-                      {picked ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4" />}
-                    </button>
-                  ) : null}
-                  <div className="relative h-16 w-12 flex-none overflow-hidden rounded bg-zinc-100">
-                    <CoverImage src={cover} alt={title} aid={aid} className="h-full w-full object-cover" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <button
-                      type="button"
-                      className="line-clamp-2 w-full text-left text-sm font-medium text-zinc-900 hover:underline"
-                      onClick={() => (batchMode ? toggleSelect(aid) : aid && props.onOpenComic(aid))}
-                      disabled={!aid}
-                    >
-                      {title}
-                    </button>
-                    <div className="truncate text-xs text-zinc-600">
-                      {author ? `${author} · ` : ""}
-                      #{aid || "—"}
-                    </div>
-                  </div>
-                  {batchMode ? null : (
-                    <div className="flex flex-none items-center gap-2">
-                      <button
-                        type="button"
-                        className="h-8 whitespace-nowrap rounded-md border border-zinc-200 bg-white px-2 text-sm text-zinc-900 hover:bg-zinc-50"
-                        onClick={() => aid && openReaderFromAid(aid, progress)}
-                        disabled={!aid || favoriteLoading}
-                      >
-                        {progress?.chapterId ? "继续阅读" : "阅读"}
-                      </button>
-                      <Button
-                        className="h-8 whitespace-nowrap rounded-md border border-zinc-200 bg-white px-2 text-sm text-red-600 hover:bg-zinc-50"
-                        onClick={() => aid && toggleFavorite(aid)}
-                        disabled={!aid || favoriteLoading}
-                        loading={!!toggleLoadingMap[aid]}
-                      >
-                        取消收藏
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
+        {actionError ? <div role="alert" className="text-sm text-red-600">{actionError}</div> : null}
       </div>
-    </div>
+      {favorites.length > 0 ? (
+        <VirtualGrid
+          items={favorites}
+          viewMode={viewMode}
+          gapClassName={viewMode === "list" ? "gap-2" : "gap-x-4 gap-y-5"}
+          getKey={(item) => item.aid}
+          renderItem={(item) => (
+            <FavoriteItem
+              item={item}
+              viewMode={viewMode}
+              batchMode={batchMode}
+              picked={selected.has(item.aid)}
+              blocked={batchLocked || dialogBusy}
+              progress={readProgress.get(item.aid)}
+              onSelect={() => toggleSelect(item.aid)}
+              onOpen={() => {
+                rememberPosition();
+                props.onOpenComic(item.aid);
+              }}
+              onRead={() => void openReaderFromAid(item.aid, readProgress.get(item.aid))}
+              onRemove={() => setPendingDelete({ item })}
+            />
+          )}
+        />
+      ) : busy ? (
+        <AlbumFeedSkeleton viewMode={viewMode} />
+      ) : !failure ? (
+        <div className="rounded-md border border-dashed border-zinc-200 p-3 text-center text-sm text-zinc-500">暂无收藏</div>
+      ) : null}
+      <AlbumFeedFooter
+        busy={busy}
+        loaded={favorites.length}
+        hasMore={feed.hasMore || feed.buffer.length > feed.limit}
+        paused={modalOpen || dialogBusy || batchLocked}
+        error={failure?.text}
+        onMore={() => void loadMore()}
+        onRetry={() => void retry()}
+      />
+      <BackToTopButton />
+      {creating ? (
+        <Modal
+          label="新建收藏夹"
+          className="w-[calc(100%_-_2rem)] max-w-sm rounded-xl border border-zinc-200 bg-surface text-zinc-900 shadow-xl"
+          onClose={() => { if (!dialogBusy) closeCreate(); }}
+        >
+          <form className="flex flex-col gap-3 p-5" onSubmit={(e) => { e.preventDefault(); void addFolder(); }}>
+            <h2 className="text-base font-semibold">新建收藏夹</h2>
+            <input
+              autoFocus
+              aria-label="收藏夹名称"
+              placeholder="输入名称"
+              className="h-9 rounded-md border border-zinc-300 bg-surface px-3 text-sm"
+              value={newFolderName}
+              disabled={dialogBusy}
+              onChange={(e) => setNewFolderName(e.currentTarget.value)}
+            />
+            {createError ? <div role="alert" className="text-sm text-red-600">{createError}</div> : null}
+            <div className="flex justify-end gap-2">
+              <button type="button" className={smallButton} disabled={dialogBusy} onClick={closeCreate}>取消</button>
+              <Button type="submit" className={smallButton} loading={dialogBusy} disabled={!newFolderName.trim()}>新建</Button>
+            </div>
+          </form>
+        </Modal>
+      ) : null}
+      <ConfirmDialog
+        open={!!pendingDelete}
+        title={deleteFolder ? `确认删除收藏夹「${deleteFolder.name}」？` :
+          pendingDelete && "item" in pendingDelete ? `确认取消收藏《${pendingDelete.item.title}》？` : ""}
+        confirmLabel={deleteFolder ? "确认删除" : "确认取消收藏"}
+        danger
+        busy={dialogBusy}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={() => void confirmDelete()}
+      />
+    </PullRefreshContainer>
   );
 }

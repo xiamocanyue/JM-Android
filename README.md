@@ -1,112 +1,112 @@
-# jm-tauri 客户端 🧭
+# JM-Android
 
-> ### 本仓库是什么
+> ### 项目说明
 >
-> 这是 **[alexsunxl/jm-tauri](https://github.com/alexsunxl/jm-tauri)** 的**修改版**（基于上游 `v0.1.25` 源码）。
-> 上游采用 **GPL-3.0** 协议，版权归上游作者与贡献者所有；本仓库的改动同样以 **GPL-3.0** 发布，
-> 完整协议见 [`LICENSE`](./LICENSE)。**想要原版请直接去上游仓库**。
-
-## 本仓库的改动
-
-| 批次 | 内容 | 文档 |
-| --- | --- | --- |
-| 1 | 暗色模式（浅色 / 深色 / 跟随系统），全站颜色改为变量驱动 | [`docs/01-darkmode.md`](docs/01-darkmode.md) |
-| 2 | 搜索增强：可指定每次加载条数、触底自动翻页、切走再回来保留结果与滚动位置 | [`docs/02-search.md`](docs/02-search.md) |
-| 3 | 圆角体系、底部导航与浮层液态玻璃、7 套主题色、导出到指定目录 / PDF、更换应用图标 | [`docs/03-ui-export-and-icon.md`](docs/03-ui-export-and-icon.md) |
-| 4 | 真机反馈修复：底部导航「阅读」菜单被裁剪、导出图片/PDF 全部失败、导出图片错位条带 | [`docs/03-ui-export-and-icon.md`](docs/03-ui-export-and-icon.md) |
-| 5 | 收藏时可指定收藏夹、新增「已缓存」页面与封面角标、移除「本地收藏」 | [`docs/05-favorites-and-cache.md`](docs/05-favorites-and-cache.md) |
-| 6 | 新增签到页面：手动签到并显示增加的经验与金币、本月打卡日历、自动打卡开关 | [`docs/06-daily-checkin.md`](docs/06-daily-checkin.md) |
-| 7 | 修复从收藏夹返回掉回默认收藏夹、新增收藏夹批量整理（多选 / 全选全夹 / 批量移动 / 批量取消收藏） | [`docs/07-favorites-batch.md`](docs/07-favorites-batch.md) |
-| 8 | 真机专项：返回键不再一按退应用、沉浸式阅读 / 常亮 / 音量键翻页、状态栏与软键盘安全区、触摸与深色细节 | [`docs/08-android-device.md`](docs/08-android-device.md) |
-| 9 | 修复开机不能自动登录：登录请求加超时与域名扫描预算，超时/断网不再被当成凭据失效清会话 | [`docs/09-auto-login.md`](docs/09-auto-login.md) |
-| 10 | 阅读统计：阅读热力图（列=周、行=星期、五档深浅）、累计时长 / 连续天数 / 累计章节，纯本地记账 | [`docs/10-reading-stats.md`](docs/10-reading-stats.md) |
-
-> 面向使用者的更新说明（每个版本的新增 / 移除 / 修复 / 安装方式与校验值）见 [`CHANGELOG.md`](CHANGELOG.md)。
-
-### 界面预览
-
-| 浅色 | 深色 |
-| --- | --- |
-| ![浅色首页](docs/images/home-light.png) | ![深色首页](docs/images/home-dark.png) |
-
-| 主题色切换 | 液态玻璃底栏 |
-| --- | --- |
-| ![主题色](docs/images/accent-purple-dark.png) | ![玻璃底栏](docs/images/glass-nav-over-content.png) |
-
-| 导出面板 | 图标 |
-| --- | --- |
-| ![导出面板](docs/images/export-panel-dark.png) | ![应用图标](docs/images/icon-launcher-preview.png) |
-
-| 已缓存 | 收藏到指定收藏夹 |
-| --- | --- |
-| ![已缓存](docs/images/cached-page.png) | ![收藏夹](docs/images/favorite-folder-picker.png) |
-
-| 签到（含奖励） | 手机端底部导航 |
-| --- | --- |
-| ![签到](docs/images/daily-checkin-success.png) | ![底部导航](docs/images/daily-bottom-nav.png) |
-
-| 收藏夹批量整理 | 返回后仍在原收藏夹 |
-| --- | --- |
-| ![批量整理](docs/images/favorites-batch-mode.png) | ![返回位置](docs/images/favorites-folder-restored.png) |
-
-### 导出图片错位的修复（第 4 批）
-
-禁漫的每张图在服务器上是「横向切成 N 条、倒序存放」的，N 由 `md5(章节ID + 文件名)` 决定，且**文件名不含扩展名**。
-导出路径当时用了带扩展名的文件名去算 N，导致大部分页条数算错、重新拼接后成为错位条带
-
-## 下载与安装
-
-预编译 APK 见本仓库的 **[Releases](../../releases)** 页面：
-
-| 文件 | ABI | sha256 |
-| --- | --- | --- |
-| `jm-0.1.25-darkmode4-universal.apk` | arm64-v8a / armeabi-v7a / x86 / x86_64 | `47bf44f08823e33e0b90b5ed18b647db78f05c48698a1deaa3a4b90f71a769e7` |
-| `jm-0.1.25-darkmode4-arm64.apk` | arm64-v8a | `d6b52f6fdbcac02ebb6ed949db305d24ac510a5934c36495b2929955ce976349` |
-
-- 包名 `com.aa.jm`，版本名 `0.1.25+darkmode4`（`versionCode 1784900003`），高于原版，**可直接覆盖安装**，登录态 / 收藏 / 阅读进度不丢。
-- ⚠️ 本仓库**不包含签名密钥**：`jm/jm-release.keystore` 与 `jm/src-tauri/keystore.properties` 已加入 `.gitignore`。
-  自己构建时需要一个**同包名**的签名密钥，否则无法覆盖安装官方版（卸载重装会丢数据）。
-- 构建方式见 [`docs/04-build-and-release.md`](docs/04-build-and-release.md)。
+> 本项目是 **[alexsunxl/jm-tauri](https://github.com/alexsunxl/jm-tauri)** 的**修改版**（基于上游 `v0.1.25` 及暗色模式衍生版 [qusuan85-dev/jm-tauri-darkmode](https://github.com/qusuan85-dev/jm-tauri-darkmode) 进行 Android 移动端交互重构与性能优化）。
+>
+> 上游采用 **GPL-3.0** 开源协议，版权归上游作者与贡献者所有；本仓库的全部修改同样以 **GPL-3.0** 协议发布，完整协议见 [`LICENSE`](./LICENSE)。**如需原版客户端，请直接前往上游仓库。**
+>
+> ⚠️ 本项目仅供技术学习与研究使用，请勿用于任何违规用途。
 
 ---
 
-<sub>以下为上游 README 原文</sub>
+## 下载与安装
 
-#  jm-tauri 客户端 🧭
+预编译 Android 安装包（APK）统一发布在本仓库的 **[Releases](https://github.com/xiamocanyue/JM-Android/releases)** 页面（也可直接访问 **[最新版本](https://github.com/xiamocanyue/JM-Android/releases/latest)** 下载）：
 
-- 🧩 Tauri + React 客户端支持 Windows / macOS / Linux / Android(apk)
-- 🛠️ 技术栈：TypeScript、React、Vite、Tailwind CSS、Tauri (Rust)
-- ⚠️ 仅供技术研究，请勿用于其他用途
-- 💬 如有问题欢迎提 ISSUE
-- ✅ 欢迎下载体验：[release](https://github.com/alexsunxl/jm-tauri/releases/latest)
+| 文件名 | 架构 (ABI) | 版本号 | SHA-256 |
+| --- | --- | --- | --- |
+| `jm-0.1.25-redesign10-arm64.apk` | `arm64-v8a` | `0.1.25+redesign10` (`1784900017`) | `CBE0887E74BD881FFC8F9ECED9E9DA01EA6DCD352C2AFB5B7768C83E92866180` |
 
-## 功能概览 ✨
-- 登录/搜索/详情/阅读
-- 详情页评论（列表/回复/安全渲染）
-- 在线收藏 / 本地收藏 / 浏览记录（含本地阅读记录补充）
-- 分类与排行
-- 阅读进度记录、继续阅读、列表进度联动
-- 离线阅读缓存：浏览自动缓存图片，详情页一键缓存封面、详情/章节数据与图片，断网或登录态失效时可打开已缓存详情并继续阅读
-- 缓存管理：总量/文件数/漫画数统计、按漫画查看与删除、阈值清理（图片与离线详情数据一并清理）
-- 代理设置与 API 域名管理（含测速）
-- 下载与本地缓存（按平台写入可写目录）
+### 安装说明
+- 应用包名为 `com.aa.jm`，最低支持 Android 7.0（API 24），目标 SDK 36，适配主流 64 位安卓手机（`arm64-v8a`）。
+- **首次切换安装**：由于签名证书不同，若手机上已安装上游原版或其他分支版本，首次安装本仓库 Release 前需先卸载旧版本（建议提前在「我的 → 网络与高级设置 → 阅读进度数据库」中导出备份）。
+- **后续升级**：本仓库后续发布的同签名版本均支持**直接覆盖安装**，登录状态、阅读进度与本地缓存不会丢失。
+- **签名安全**：本仓库不包含任何签名私钥（`*.keystore`、`keystore.properties` 已加入 `.gitignore`）。
 
-## why jm-tauri（亮点） 📌
-### 性能和体验
-- 基于rust和webview，性能好到爆炸
-- 多话连读：读到章节末尾后上拉即可进入下一话，无需返回目录切换章节
-- 阅读图片调度支持“可视区优先 + 慢启动爬升（先低并发快速出首屏的图片，再逐步加速到并发上限）”：先保首屏/可视内容，再自动拉满到并发上限，弱网和高速网络下都更稳更快
-### 阅读进度
-- 自动记录到章节/页
-- 列表内可直接继续阅读
-- 支持本地收藏与历史记录的进度联动
+---
 
-## 开发文档 📚
-- 图片超分TODO：`doc/sr.md`
-- APK/JDK 说明：`doc/android-apk.md`
-- 本地运行与构建：`doc/dev.md`
+## 核心功能
 
-## 参考项目 🔗
-- JMComic-Crawler-Python：`https://github.com/hect0x7/JMComic-Crawler-Python`
-- JMComic-Api-Java：`https://github.com/JUKOMU/JMComic-Api-Java`
-- JMComic-qt：`https://github.com/tonquer/JMComic-qt`
+### 1. 移动端五栏扁平导航与统一视觉
+- 底部液态玻璃导航栏精简为 **首页 / 收藏 / 缓存 / 记录 / 我的** 5 个独立栏目，每个栏目职责清晰不重叠；每日签到收纳至「我的」页面。
+- 首页、收藏、缓存、浏览记录统一采用无外框卡片网格（默认卡片视图，支持单图标一键切换列表/卡片），封面支持脉冲骨架占位与 150ms 淡入效果。
+
+### 2. 首页发现、个性化推荐与合并搜索
+- **为你推荐**：根据账号在线收藏作品的标签自动召回推荐（横向滑动最多 10 张卡片，支持「换一批」与失败重试；单条作品/搜索受限时自动容错跳过）。
+- **四榜无限滚动**：首页集成 **最新 / 日榜 / 周榜 / 月榜** 与「全部 / 日漫 / 同人 / 单行本」筛选，全部采用虚拟滚动无限加载，支持下拉刷新（不阻塞于推荐加载）与悬浮回到顶部。
+- **首页内置搜索**：顶部常驻搜索栏，点击原地展开完整搜索面板（排序胶囊切换、每次加载条数设置、触底自动续载与详情返回精准恢复滚动位置），内置分类标签快捷检索。
+- **内联固定搜索记录**：在搜索控制区与分类标签之间固定展示最近 **12 条** 搜索记录（支持单条删除与一键清空）；支持输入纯数字或 `JM+数字` 直达作品详情并自动写入搜索记录。
+
+### 3. 阅读器与护眼外观
+- **图片缩放**：阅读时支持双指捏合缩放（`1x–3x`）、双击快速缩放（`1x ↔ 2x`）、放大后拖拽平移与一键重置；桌面端支持 `Ctrl + 滚轮` 缩放与拖拽。
+- **阅读菜单**：内置页码进度条快速跳转与多话章节目录切换；支持多话连读、Android 沉浸式阅读与音量键翻页。
+- **柔和护眼主题与夜间滤镜**：
+  - 浅色模式采用低眩光暖纸色调，深色模式压低背景与封面刺眼亮度，支持浅色 / 深色 / 跟随系统与 7 套主题色；
+  - 夜间模式支持独立调节阅读图片亮度（`50%–100%`）与暖色叠加强度（`0%–35%`）并实时预览。
+
+### 4. 收藏、缓存与浏览记录
+- **收藏夹胶囊管理**：在线收藏顶部以横向胶囊栏展示所有收藏夹，支持新建收藏夹、按收藏/更新时间排序以及批量整理（多选 / 全选全夹 / 批量移动 / 批量取消收藏）。
+- **长按管理**：在线收藏卡片、自定义收藏夹胶囊与已缓存卡片均支持 **长按（桌面端右键）弹出确认框删除 / 取消收藏**，卡片内仅保留「阅读 / 继续阅读」按钮。
+- **详情页与离线导出**：详情页保留完整标签、作者、简介、章节与评论，首次阅读直接显示「开始阅读」；支持一键离线缓存、按漫画查看/清理缓存，以及导出图片到指定目录或合并 PDF。
+
+### 5. 移动端交互与性能专项优化
+- **防误触设置页**：滑条内置纵向滑屏方向锁，上下翻动设置页时不会误调亮度、暖色或并发数；复选框统一改为滑动开关；低频高级配置收纳进默认折叠的「网络与高级设置」。
+- **前端虚拟化与秒切缓存**：收藏、首页、历史均使用虚拟滚动列表与逐页增量渲染，切 Tab 或切收藏夹保留会话内内存快照，返回即刻显示。
+- **Rust 后端连接与封面提速**：按代理配置复用全局 HTTP/TLS 长连接池；封面本地磁盘缓存命中直接零排队返回，未命中采用 6 并发队列与临时文件原子写入。
+
+---
+
+## 使用指南
+
+### 快速上手
+1. 从 **[Releases](https://github.com/xiamocanyue/JM-Android/releases/latest)** 下载最新 APK 安装到安卓手机。
+2. 打开应用登录 JM 账号（也可先跳过登录以游客身份浏览，后续随时在 **我的 → 去登录** 登录账号）。
+3. 若首次加载较慢，可在 **我的 → 网络与高级设置 → API 域名** 点击「更新列表」和「测速」，切换延迟最低的可用节点。
+4. **网络代理说明**：
+   - **手机端**：如果已开启系统级 VPN / Clash（VPN 模式），流量会自动走代理，**设置中的「网络代理」保持留空即可**；
+   - **电脑端**：未开 TUN 全局模式时，可在「网络代理」中填写本地代理地址（如 `socks5://127.0.0.1:7890`）保存后生效。
+
+### 常用手势一览
+| 场景 | 操作方式 |
+| --- | --- |
+| 阅读器缩放 | 双指捏合放大/缩小；双击在 `1x` 与 `2x` 间切换；放大后单指拖拽平移 |
+| 刷新首页 / 收藏 / 记录 | 滑动到页面顶部后继续下拉释放 |
+| 取消收藏 / 删除收藏夹 / 删除缓存 | 长按目标卡片或自定义收藏夹胶囊（桌面端右键），在确认弹窗中确认 |
+| 直达指定作品 | 首页搜索栏输入纯数字或 `JM123456` 直接打开对应详情页 |
+| 调节设置页滑条 | 手机端左右横向拖动滑条即可调值（上下滑屏不会误触） |
+
+---
+
+## 本地开发与构建
+
+### 环境要求
+- **Node.js** `>= 20`（推荐 `22+`）与 **pnpm**
+- **Rust** 工具链（桌面端需 MSVC / 系统构建工具；Android 构建需 `aarch64-linux-android` target）
+- **Android 打包额外依赖**：JDK 17、Android SDK（Platform 36 + Build-Tools 35）、Android NDK 29
+
+### 常用命令
+```bash
+cd jm
+pnpm install
+
+# 前端热更新开发
+pnpm dev
+
+# 桌面端联调
+pnpm tauri dev
+
+# 前端类型检查与生产构建
+pnpm build
+
+# Android Release APK 构建（需提前配置 ANDROID_HOME / NDK_HOME / JAVA_HOME）
+pnpm tauri android build --apk true --aab false --target aarch64
+```
+
+---
+
+## 致谢与协议
+
+- 上游原项目：[alexsunxl/jm-tauri](https://github.com/alexsunxl/jm-tauri)
+- 衍生参考仓库：[qusuan85-dev/jm-tauri-darkmode](https://github.com/qusuan85-dev/jm-tauri-darkmode)
+- 开源协议：[GNU General Public License v3.0](./LICENSE)

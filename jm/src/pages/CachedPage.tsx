@@ -7,20 +7,20 @@
  * from the API when that is possible, and the row falls back to its AID offline.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Play, Trash2 } from "lucide-react";
+import { Loader2, Play } from "lucide-react";
 
 import type { Session } from "../auth/session";
+import AlbumFeedSkeleton from "../components/AlbumFeedSkeleton";
 import Button from "../components/Button";
 import ConfirmDialog from "../components/ConfirmDialog";
 import CoverImage from "../components/CoverImage";
 import EmptyState from "../components/EmptyState";
 import ListViewToggle from "../components/ListViewToggle";
-import ShelfTabs from "../components/ShelfTabs";
-import Loading from "../components/Loading";
 import { useToast } from "../components/Toast";
 import { refreshCachedAlbums } from "../cache/cachedAlbums";
 import { getImgBase } from "../config/endpoints";
-import { usePersistedViewMode } from "../hooks/usePersistedViewMode";
+import { useLongPress } from "../hooks/useLongPress";
+import { usePersistedViewMode, type ViewMode } from "../hooks/usePersistedViewMode";
 import { getReadProgress } from "../reading/progress";
 import { readStorage, writeStorage } from "../utils/storage";
 
@@ -62,6 +62,11 @@ type CachedSort = "newest" | "size" | "title";
 
 const viewKey = "jm_view_cached";
 const sortKey = "jm_sort_cached";
+const cachedSortOptions = [
+  { value: "newest", label: "最近" },
+  { value: "size", label: "体积" },
+  { value: "title", label: "标题" },
+] as const;
 /** Titles learned from the API in this session, so revisiting is instant. */
 const titleCache = new Map<string, { title: string; author: string }>();
 
@@ -105,6 +110,107 @@ async function mapLimited<T, R>(
   });
   await Promise.all(runners);
   return out;
+}
+
+function CachedItem(props: {
+  row: CachedRow;
+  viewMode: ViewMode;
+  reading: boolean;
+  deleteOpen: boolean;
+  onOpenComic: (aid: string) => void;
+  onRead: () => void;
+  onDelete: () => void;
+}) {
+  const { row, viewMode, reading, deleteOpen, onOpenComic, onRead, onDelete } = props;
+  const longPress = useLongPress(onDelete, { disabled: deleteOpen });
+  const readLabel = getReadProgress("jm", row.aid)?.chapterId ? "继续阅读" : "阅读";
+  const title = row.title || `本子 ${row.aid}`;
+  const size = formatBytes(row.bytes);
+  return viewMode === "card" ? (
+    <div
+      {...longPress}
+      className="flex h-full min-w-0 select-none flex-col gap-1 transition-transform active:scale-[0.98]"
+    >
+      <button
+        type="button"
+        className="relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-zinc-100"
+        aria-label={`查看《${title}》详情`}
+        onClick={() => onOpenComic(row.aid)}
+      >
+        <CoverImage
+          src={`${getImgBase()}/media/albums/${row.aid}_3x4.jpg`}
+          alt={title}
+          className="h-full w-full object-cover"
+        />
+        <span className="absolute bottom-2 right-2 rounded-pill bg-black/55 px-2 py-[3px] font-mono text-[10px] text-white">#{row.aid}</span>
+      </button>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <button
+          type="button"
+          className="line-clamp-2 h-9 text-left text-[13px] font-medium leading-snug text-zinc-900 hover:underline"
+          onClick={() => onOpenComic(row.aid)}
+        >
+          {title}
+        </button>
+        <div className="flex min-w-0 items-baseline gap-1 text-[11px] text-zinc-500">
+          {row.author ? <span className="truncate" title={row.author}>{row.author}</span> : null}
+          <span className="shrink-0">{row.author ? `· ${size}` : size}</span>
+        </div>
+        <Button
+          className="mt-auto h-8 rounded-lg border border-zinc-200 bg-surface text-xs text-zinc-900 hover:bg-zinc-50"
+          onClick={onRead}
+          loading={reading}
+        >
+          {readLabel}
+        </Button>
+      </div>
+    </div>
+  ) : (
+    <div
+      {...longPress}
+      className="flex min-w-0 select-none items-center gap-3 overflow-hidden rounded-md border border-zinc-200 bg-surface px-3 py-2 transition-transform active:scale-[0.98]"
+    >
+      <div className="relative h-16 w-12 flex-none overflow-hidden rounded bg-zinc-100">
+        <CoverImage
+          src={`${getImgBase()}/media/albums/${row.aid}_3x4.jpg`}
+          alt={row.title || row.aid}
+          className="h-full w-full object-cover"
+        />
+      </div>
+      <div className="min-w-0 flex-1">
+        <button
+          type="button"
+          className="line-clamp-2 w-full text-left text-sm font-medium text-zinc-900 hover:underline"
+          onClick={() => onOpenComic(row.aid)}
+        >
+          {title}
+        </button>
+        <div className="truncate text-xs text-zinc-600">
+          {row.author ? `${row.author} · ` : ""}#{row.aid}
+        </div>
+        <div className="truncate text-xs text-zinc-500">
+          {size} · {row.files} 个文件
+          {row.cachedChapters ? ` · 已存 ${row.cachedChapters} 话` : ""}
+          {row.newestMs ? ` · ${new Date(row.newestMs).toLocaleDateString()}` : ""}
+        </div>
+      </div>
+      <div className="flex flex-none items-center gap-2">
+        <button
+          type="button"
+          className="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-md border border-zinc-200 bg-surface px-2 text-sm text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
+          onClick={onRead}
+          disabled={reading}
+        >
+          {reading ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Play className="h-3.5 w-3.5" />
+          )}
+          {readLabel}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export default function CachedPage(props: {
@@ -318,30 +424,35 @@ export default function CachedPage(props: {
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      <ShelfTabs />
-      <div className="font-mono text-[11px] tracking-wide text-zinc-500">
-        已缓存 · {rows.length} 个本子 · 共 {formatBytes(totalBytes)}
-        {visible.length !== rows.length ? ` · 筛选出 ${visible.length} 个` : ""}
-        {loading && rows.length > 0 ? " · 正在刷新…" : ""}
-      </div>
-
-      <div className="min-w-0 overflow-hidden rounded-lg border border-zinc-200 bg-white p-4 shadow-sm">
+      <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-zinc-200 bg-surface p-3 shadow-sm">
+        <div className="font-mono text-[11px] tracking-wide text-zinc-500">
+          已缓存 · {rows.length} 个本子 · 共 {formatBytes(totalBytes)}
+          {visible.length !== rows.length ? ` · 筛选出 ${visible.length} 个` : ""}
+          {loading && rows.length > 0 ? " · 正在刷新…" : ""}
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <input
             className="h-9 min-w-[160px] flex-1 rounded-pill border border-zinc-300 px-3.5 text-[13px]"
+            aria-label="按标题、作者或 AID 筛选"
             placeholder="按标题、作者或 AID 筛选"
             value={filter}
             onChange={(e) => setFilter(e.currentTarget.value)}
           />
-          <select
-            className="h-9 rounded-md border border-zinc-200 bg-white px-2 text-sm"
-            value={sortMode}
-            onChange={(e) => setSortMode(e.currentTarget.value as CachedSort)}
-          >
-            <option value="newest">最近缓存</option>
-            <option value="size">占用大小</option>
-            <option value="title">标题</option>
-          </select>
+          <div className="flex gap-1.5" role="group" aria-label="缓存排序">
+            {cachedSortOptions.map(({ value, label }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={sortMode === value}
+                className={`h-[30px] rounded-pill border px-3 text-xs font-medium transition-colors ${sortMode === value
+                  ? "border-zinc-900 bg-zinc-900 text-white"
+                  : "border-zinc-300 text-zinc-600 hover:text-zinc-900"}`}
+                onClick={() => setSortMode(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
@@ -356,7 +467,7 @@ export default function CachedPage(props: {
         {error && rows.length > 0 ? (
           <div
             role="alert"
-            className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
           >
             <span className="min-w-0 flex-1">{error}</span>
             <button
@@ -369,164 +480,57 @@ export default function CachedPage(props: {
             </button>
           </div>
         ) : null}
-
-        {loading && rows.length === 0 ? (
-          <Loading />
-        ) : error && rows.length === 0 ? (
-          <div className="mt-4">
-            <EmptyState
-              title="无法读取缓存"
-              description={error}
-              action={
-                <button
-                  type="button"
-                  className="h-8 rounded-pill border border-zinc-300 bg-surface px-3 text-xs font-medium hover:bg-zinc-50"
-                  onClick={() => void load()}
-                >
-                  重试
-                </button>
-              }
-            />
-          </div>
-        ) : visible.length === 0 ? (
-          <div className="mt-4">
-            <EmptyState
-              title={rows.length === 0 ? "还没有缓存的本子" : "没有符合筛选条件的本子"}
-              description={
-                rows.length === 0
-                  ? "在漫画详情页点「一键缓存」，或在阅读时让它自动缓存即可。"
-                  : "换一个标题、作者或 AID 再试试。"
-              }
-              action={
-                rows.length > 0 ? (
-                  <button
-                    type="button"
-                    className="h-8 rounded-pill border border-zinc-300 bg-surface px-3 text-xs font-medium hover:bg-zinc-50"
-                    onClick={() => setFilter("")}
-                  >
-                    清除筛选
-                  </button>
-                ) : undefined
-              }
-            />
-          </div>
-        ) : viewMode === "card" ? (
-          <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-3">
-            {visible.map((row) => (
-              <div
-                key={row.aid}
-                className="flex h-full flex-col overflow-hidden rounded-md border border-zinc-200 bg-surface"
-              >
-                <button
-                  type="button"
-                  className="relative aspect-[3/4] w-full overflow-hidden bg-zinc-100"
-                  onClick={() => props.onOpenComic(row.aid)}
-                >
-                  <CoverImage
-                    src={`${getImgBase()}/media/albums/${row.aid}_3x4.jpg`}
-                    alt={row.title || row.aid}
-                    className="h-full w-full object-cover"
-                  />
-                </button>
-                <div className="flex flex-1 flex-col gap-1 p-2">
-                  <button
-                    type="button"
-                    className="line-clamp-2 text-left text-sm font-medium text-zinc-900 hover:underline"
-                    onClick={() => props.onOpenComic(row.aid)}
-                  >
-                    {row.title || `本子 ${row.aid}`}
-                  </button>
-                  <div className="truncate text-xs text-zinc-600">
-                    {row.author ? `${row.author}` : `#${row.aid}`}
-                  </div>
-                  <div className="truncate text-xs text-zinc-500">
-                    {formatBytes(row.bytes)} · {row.files} 个文件
-                    {row.cachedChapters ? ` · 已存 ${row.cachedChapters} 话` : ""}
-                  </div>
-                  <div className="mt-auto flex items-center gap-2">
-                    <Button
-                      className="h-7 flex-1 rounded-md border border-zinc-200 bg-surface text-xs text-zinc-900 hover:bg-zinc-50"
-                      onClick={() => void openReader(row)}
-                      loading={!!openReaderLoading[row.aid]}
-                    >
-                      阅读
-                    </Button>
-                    <Button
-                      className="h-7 flex-1 rounded-md border border-zinc-200 bg-surface text-xs text-red-600 hover:bg-zinc-50"
-                      onClick={() => setPendingDelete(row)}
-                      loading={!!deleting[row.aid]}
-                    >
-                      删除
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="mt-3 flex min-w-0 flex-col gap-2">
-            {visible.map((row) => (
-              <div
-                key={row.aid}
-                className="flex min-w-0 items-center gap-3 overflow-hidden rounded-md border border-zinc-200 bg-surface px-3 py-2"
-              >
-                <div className="relative h-16 w-12 flex-none overflow-hidden rounded bg-zinc-100">
-                  <CoverImage
-                    src={`${getImgBase()}/media/albums/${row.aid}_3x4.jpg`}
-                    alt={row.title || row.aid}
-                    className="h-full w-full object-cover"
-                  />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <button
-                    type="button"
-                    className="line-clamp-2 w-full text-left text-sm font-medium text-zinc-900 hover:underline"
-                    onClick={() => props.onOpenComic(row.aid)}
-                  >
-                    {row.title || `本子 ${row.aid}`}
-                  </button>
-                  <div className="truncate text-xs text-zinc-600">
-                    {row.author ? `${row.author} · ` : ""}#{row.aid}
-                  </div>
-                  <div className="truncate text-xs text-zinc-500">
-                    {formatBytes(row.bytes)} · {row.files} 个文件
-                    {row.cachedChapters ? ` · 已存 ${row.cachedChapters} 话` : ""}
-                    {row.newestMs ? ` · ${new Date(row.newestMs).toLocaleDateString()}` : ""}
-                  </div>
-                </div>
-                <div className="flex flex-none items-center gap-2">
-                  <button
-                    type="button"
-                    className="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-md border border-zinc-200 bg-surface px-2 text-sm text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
-                    onClick={() => void openReader(row)}
-                    disabled={!!openReaderLoading[row.aid]}
-                  >
-                    {openReaderLoading[row.aid] ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5" />
-                    )}
-                    阅读
-                  </button>
-                  <button
-                    type="button"
-                    className="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-md border border-zinc-200 bg-surface px-2 text-sm text-red-600 hover:bg-zinc-50 disabled:opacity-60"
-                    onClick={() => setPendingDelete(row)}
-                    disabled={!!deleting[row.aid]}
-                  >
-                    {deleting[row.aid] ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-3.5 w-3.5" />
-                    )}
-                    删除
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
       </div>
+      {loading && rows.length === 0 ? (
+        <AlbumFeedSkeleton viewMode={viewMode} />
+      ) : error && rows.length === 0 ? (
+        <EmptyState
+          title="无法读取缓存"
+          description={error}
+          action={
+            <button
+              type="button"
+              className="h-8 rounded-pill border border-zinc-300 bg-surface px-3 text-xs font-medium hover:bg-zinc-50"
+              onClick={() => void load()}
+            >
+              重试
+            </button>
+          }
+        />
+      ) : visible.length === 0 ? (
+        <EmptyState
+          title={rows.length === 0 ? "还没有缓存的本子" : "没有符合筛选条件的本子"}
+          description={
+            rows.length === 0
+              ? "在漫画详情页点「一键缓存」，或在阅读时让它自动缓存即可。"
+              : "换一个标题、作者或 AID 再试试。"
+          }
+          action={rows.length > 0 ? (
+            <button
+              type="button"
+              className="h-8 rounded-pill border border-zinc-300 bg-surface px-3 text-xs font-medium hover:bg-zinc-50"
+              onClick={() => setFilter("")}
+            >
+              清除筛选
+            </button>
+          ) : undefined}
+        />
+      ) : (
+        <div className={viewMode === "card" ? "grid grid-cols-2 gap-x-4 gap-y-5 md:grid-cols-3" : "flex min-w-0 flex-col gap-2"}>
+          {visible.map((row) => (
+            <CachedItem
+              key={row.aid}
+              row={row}
+              viewMode={viewMode}
+              reading={!!openReaderLoading[row.aid]}
+              deleteOpen={!!pendingDelete}
+              onOpenComic={props.onOpenComic}
+              onRead={() => void openReader(row)}
+              onDelete={() => setPendingDelete(row)}
+            />
+          ))}
+        </div>
+      )}
       <ConfirmDialog
         open={!!pendingDelete}
         title="确认删除缓存"

@@ -4,6 +4,63 @@ const KEY_READ_MAX_CONCURRENCY = "jm_read_max_concurrency";
 const KEY_CONTINUOUS_READING = "jm_continuous_reading";
 const KEY_READ_VOLUME_KEYS = "jm_read_volume_keys";
 const KEY_READ_IMMERSIVE = "jm_read_immersive";
+const KEY_NIGHT_FILTER = "jm_read_night_filter";
+
+export const NIGHT_FILTER_BRIGHTNESS = { min: 0.5, max: 1, step: 0.02 };
+export const NIGHT_FILTER_WARMTH = { min: 0, max: 0.35, step: 0.02 };
+
+const DEFAULT_NIGHT_FILTER = {
+  nightFilterEnabled: true,
+  nightFilterBrightness: 0.78,
+  nightFilterWarmth: 0.08,
+};
+
+function normalizeNightFilter(settings: Partial<typeof DEFAULT_NIGHT_FILTER>) {
+  const { nightFilterEnabled, nightFilterBrightness, nightFilterWarmth } = settings;
+  return {
+    nightFilterEnabled:
+      typeof nightFilterEnabled === "boolean"
+        ? nightFilterEnabled
+        : DEFAULT_NIGHT_FILTER.nightFilterEnabled,
+    nightFilterBrightness: clampFilterValue(
+      nightFilterBrightness,
+      NIGHT_FILTER_BRIGHTNESS,
+      DEFAULT_NIGHT_FILTER.nightFilterBrightness,
+    ),
+    nightFilterWarmth: clampFilterValue(
+      nightFilterWarmth,
+      NIGHT_FILTER_WARMTH,
+      DEFAULT_NIGHT_FILTER.nightFilterWarmth,
+    ),
+  };
+}
+
+function clampFilterValue(
+  value: number | undefined,
+  range: { min: number; max: number },
+  fallback: number,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(range.max, Math.max(range.min, value));
+}
+
+export function getNightFilterSettings() {
+  try {
+    return normalizeNightFilter(JSON.parse(localStorage.getItem(KEY_NIGHT_FILTER) ?? "{}") ?? {});
+  } catch {
+    return DEFAULT_NIGHT_FILTER;
+  }
+}
+
+export function setNightFilterSettings(settings: Partial<typeof DEFAULT_NIGHT_FILTER>) {
+  const next = normalizeNightFilter({ ...getNightFilterSettings(), ...settings });
+  try {
+    localStorage.setItem(KEY_NIGHT_FILTER, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(new Event("jm:settings"));
+}
 
 export const DEFAULT_WHEEL_MULTIPLIER = 2.2;
 export const MIN_WHEEL_MULTIPLIER = 1;
