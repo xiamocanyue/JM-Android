@@ -21,7 +21,6 @@ type NativeProgress = Array<Omit<ReadProgress, "source">>;
 
 let historySnapshot: {
   sessionUid: string;
-  cookies: Session["cookies"];
   feed?: AlbumFeedSnapshot;
   nativeProgress?: NativeProgress;
   scrollY: number;
@@ -52,7 +51,7 @@ type HistoryPageProps = {
 };
 
 export default function HistoryPage(props: HistoryPageProps) {
-  const sessionUid = `${String(props.session.user.uid)}:${props.session.savedAt}`;
+  const sessionUid = String(props.session.user.uid);
   return <HistoryFeed key={sessionUid} {...props} sessionUid={sessionUid} />;
 }
 
@@ -60,16 +59,16 @@ function HistoryFeed(props: HistoryPageProps & { sessionUid: string }) {
   const [viewMode, setViewMode] = usePersistedViewMode("jm_view_history");
   const { showToast } = useToast();
   const { sessionUid } = props;
-  const { cookies } = props.session;
-  const [position] = useState(() => historySnapshot?.sessionUid === sessionUid && historySnapshot.cookies === cookies
-    ? historySnapshot : undefined);
+  const cookiesRef = useRef(props.session.cookies);
+  cookiesRef.current = props.session.cookies;
+  const [position] = useState(() => historySnapshot?.sessionUid === sessionUid ? historySnapshot : undefined);
   const fetchPage = useCallback(async (page: number) => {
     const { invoke } = await import("@tauri-apps/api/core");
-    return parseAlbumPage(await invoke("api_history", { page: String(page), cookies }), "记录");
-  }, [cookies]);
+    return parseAlbumPage(await invoke("api_history", { page: String(page), cookies: cookiesRef.current }), "记录");
+  }, []);
   const { feed, busy, failure, refresh, loadMore, retry } = useAlbumFeed(fetchPage, props.onAuthExpired, position?.feed);
   const { data: nativeProgress, isLoading: loadingLocal, isValidating: refreshingLocal, mutate: refreshLocal } = useSWR(
-    ["read-progress-history", sessionUid, cookies],
+    ["read-progress-history", sessionUid],
     loadNativeProgress,
     {
       fallbackData: position?.nativeProgress,
@@ -120,8 +119,8 @@ function HistoryFeed(props: HistoryPageProps & { sessionUid: string }) {
     const { feed, nativeProgress } = latestData.current;
     const loadedFeed = feed.nextPage > 1 ? feed : undefined;
     if (!loadedFeed && nativeProgress === undefined) return;
-    historySnapshot = { sessionUid, cookies, feed: loadedFeed, nativeProgress, scrollY: scrollY.current };
-  }, [cookies, sessionUid]);
+    historySnapshot = { sessionUid, feed: loadedFeed, nativeProgress, scrollY: scrollY.current };
+  }, [sessionUid]);
 
   useLayoutEffect(() => {
     latestData.current = { feed, nativeProgress };
@@ -169,7 +168,7 @@ function HistoryFeed(props: HistoryPageProps & { sessionUid: string }) {
       const { invoke } = await import("@tauri-apps/api/core");
       const raw = await invoke<any>("api_album", {
         id: aid,
-        cookies: props.session.cookies,
+        cookies: cookiesRef.current,
       });
       const series = Array.isArray(raw?.series) ? raw.series : [];
       const chapters =

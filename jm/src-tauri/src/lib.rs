@@ -1,9 +1,9 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 use std::collections::HashMap;
+use std::error::Error as _;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{atomic::AtomicUsize, OnceLock};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aes::Aes256;
@@ -33,6 +33,7 @@ static COVER_TEMP_FILE_NONCE: AtomicUsize = AtomicUsize::new(0);
 static REGISTER_COOKIE_JAR: OnceLock<Arc<reqwest::cookie::Jar>> = OnceLock::new();
 static JM_API_BASES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static JM_API_BASE_INDEX: AtomicUsize = AtomicUsize::new(0);
+static LAST_AUTO_DOMAIN_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
 static READ_PROGRESS_DB: OnceLock<Result<sled::Db, String>> = OnceLock::new();
 
 const JM_HEADER_VER: &str = "1.7.5";
@@ -48,6 +49,7 @@ const JM_APP_DATA_SECRET_DEFAULT: &str = "185Hcomic3PAPP7R";
 const JM_APP_TOKEN_SECRET_DEFAULT: &str = "18comicAPP";
 const JM_APP_TOKEN_SECRET_2_DEFAULT: &str = "18comicAPPContent";
 const JM_API_DOMAIN_SERVER_SECRET: &str = "diosfjckwpqpdfjkvnqQjsik";
+const AUTO_DOMAIN_REFRESH_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 const LOG_ROTATE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_ROTATE_FILES: usize = 3;
 
@@ -245,23 +247,13 @@ struct ExportResult {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ApiLoginResponse {
-    code: i64,
-    #[serde(default)]
-    error_msg: String,
-    #[serde(default)]
-    message: String,
-    data: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ApiEnvelope {
     code: i64,
     #[serde(default)]
     error_msg: String,
     #[serde(default)]
     message: String,
+    #[serde(default)]
     data: serde_json::Value,
 }
 
@@ -795,13 +787,10 @@ fn http_client() -> Result<reqwest::Client, String> {
     }
 
     let mut builder = reqwest::Client::builder()
-        // A request without a deadline is the reason a cold start could sit on
-        // "正在自动登录": `login` walks every candidate domain in turn, and a
-        // dead domain used to hang until the OS gave up on the TCP connect,
-        // long after the frontend's own wait had expired. Failing fast keeps
-        // the whole sweep inside that window.
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(15))
         .pool_max_idle_per_host(8);
     if let Some(p) = &proxy {
         builder =
@@ -812,6 +801,14 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("create http client failed: {e}"))?;
     *cache = Some((proxy, client.clone()));
     Ok(client)
+}
+
+fn reset_http_client() {
+    if let Some(lock) = HTTP_CLIENT_CACHE.get() {
+        if let Ok(mut cache) = lock.lock() {
+            *cache = None;
+        }
+    }
 }
 
 fn extract_build_tag(version: &str) -> Option<String> {
@@ -1195,11 +1192,14 @@ async fn api_config_set_socks_proxy(proxy: Option<String>) -> Result<(), String>
         reqwest::Proxy::all(p).map_err(|e| format!("invalid proxy url: {e}"))?;
     }
 
-    let mut cfg = config_state()
-        .lock()
-        .map_err(|_| "config lock poisoned".to_string())?;
-    cfg.socks_proxy = proxy;
-    save_config_to_disk(&cfg)?;
+    {
+        let mut cfg = config_state()
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        cfg.socks_proxy = proxy;
+        save_config_to_disk(&cfg)?;
+    }
+    reset_http_client();
     Ok(())
 }
 
@@ -1817,27 +1817,19 @@ fn get_api_bases() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn set_api_bases(list: Vec<String>) {
-    if list.is_empty() {
-        return;
-    }
-
+fn set_api_bases(bases: &mut Vec<String>, list: Vec<String>) {
     let selected = config_state()
         .lock()
         .ok()
         .and_then(|c| c.api_base_selected.clone());
-    let prev = current_api_base();
-    let mut next_idx = 0usize;
-    if let Some(target) = selected.as_ref().or(prev.as_ref()) {
-        if let Some(pos) = list.iter().position(|b| b == target) {
-            next_idx = pos;
-        }
-    }
-
-    if let Ok(mut bases) = api_bases_state().lock() {
-        *bases = list;
-        JM_API_BASE_INDEX.store(next_idx, Ordering::Relaxed);
-    }
+    let prev = bases.get(JM_API_BASE_INDEX.load(Ordering::Relaxed));
+    let next_idx = selected
+        .as_ref()
+        .or(prev)
+        .and_then(|target| list.iter().position(|base| base == target))
+        .unwrap_or(0);
+    *bases = list;
+    JM_API_BASE_INDEX.store(next_idx, Ordering::Relaxed);
 }
 
 #[allow(dead_code)]
@@ -1852,7 +1844,9 @@ fn update_api_base_list(list: Vec<String>) -> Result<(), String> {
         cfg.api_base_list = list.clone();
         save_config_to_disk(&cfg)?;
     }
-    set_api_bases(list);
+    if let Ok(mut bases) = api_bases_state().lock() {
+        set_api_bases(&mut bases, list);
+    }
     Ok(())
 }
 
@@ -1860,32 +1854,48 @@ fn update_api_domain_cache(list: Vec<String>) -> Result<(), String> {
     if list.is_empty() {
         return Ok(());
     }
-    save_api_domain_cache(&list)?;
-    set_api_bases(list);
+    {
+        let mut bases = api_bases_state()
+            .lock()
+            .map_err(|_| "api domain cache lock poisoned".to_string())?;
+        save_api_domain_cache(&list)?;
+        set_api_bases(&mut bases, list);
+    }
+    reset_http_client();
     Ok(())
 }
 
-fn api_base_candidates() -> Vec<(usize, String)> {
-    let bases = get_api_bases();
+fn api_base_candidates() -> Vec<String> {
+    let Ok(bases) = api_bases_state().lock() else {
+        return Vec::new();
+    };
     if bases.is_empty() {
         return Vec::new();
     }
     let start = JM_API_BASE_INDEX.load(Ordering::Relaxed) % bases.len();
-    let mut out = Vec::with_capacity(bases.len());
-    for (offset, _base) in bases.iter().enumerate() {
-        let idx = (start + offset) % bases.len();
-        out.push((idx, bases[idx].clone()));
+    bases[start..]
+        .iter()
+        .chain(&bases[..start])
+        .cloned()
+        .collect()
+}
+
+fn remember_api_base(base: &str) {
+    // The domain list can change while a request is in flight.
+    if let Ok(bases) = api_bases_state().lock() {
+        if let Some(idx) = bases.iter().position(|candidate| candidate == base) {
+            JM_API_BASE_INDEX.store(idx, Ordering::Relaxed);
+        }
     }
-    out
 }
 
 fn current_api_base() -> Option<String> {
-    let bases = get_api_bases();
-    if bases.is_empty() {
-        return None;
-    }
-    let idx = JM_API_BASE_INDEX.load(Ordering::Relaxed) % bases.len();
-    let base = bases.get(idx).cloned();
+    let base = {
+        let bases = api_bases_state().lock().ok()?;
+        bases
+            .get(JM_API_BASE_INDEX.load(Ordering::Relaxed))
+            .cloned()
+    };
     if let Some(b) = &base {
         logl!("[tauri][api] current api base: {}", b);
     }
@@ -1898,7 +1908,17 @@ fn should_retry_status(status: reqwest::StatusCode) -> bool {
 }
 
 fn should_retry_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect()
+    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    message
 }
 
 fn should_retry_body(text: &str) -> bool {
@@ -1922,21 +1942,23 @@ fn api_api_base_list() -> Result<Vec<String>, String> {
 fn api_api_base_select(base: String) -> Result<String, String> {
     let normalized =
         normalize_api_base_root(&base).ok_or_else(|| "invalid api base".to_string())?;
-    let bases = get_api_bases();
-    let idx = bases
-        .iter()
-        .position(|b| b == &normalized)
-        .ok_or_else(|| format!("api base not found: {normalized}"))?;
-
     {
+        let bases = api_bases_state()
+            .lock()
+            .map_err(|_| "api domain cache lock poisoned".to_string())?;
+        let idx = bases
+            .iter()
+            .position(|b| b == &normalized)
+            .ok_or_else(|| format!("api base not found: {normalized}"))?;
         let mut cfg = config_state()
             .lock()
             .map_err(|_| "config lock poisoned".to_string())?;
         cfg.api_base_selected = Some(normalized.clone());
         save_config_to_disk(&cfg)?;
+        JM_API_BASE_INDEX.store(idx, Ordering::Relaxed);
     }
 
-    JM_API_BASE_INDEX.store(idx, Ordering::Relaxed);
+    reset_http_client();
     Ok(normalized)
 }
 
@@ -2026,15 +2048,17 @@ fn parse_series_latest(series: &[serde_json::Value]) -> Option<(String, Option<S
 }
 
 async fn fetch_api_domain_list() -> Result<Vec<String>, String> {
-    let client = http_client()?;
     let mut last_err: Option<String> = None;
     for url in JM_API_DOMAIN_SERVER_LIST {
+        let client = http_client()?;
         logl!("[tauri][api] domain fetch start url={}", url);
         let resp = match client.get(*url).send().await {
             Ok(r) => r,
             Err(e) => {
-                last_err = Some(format!("fetch failed: {e}"));
+                reset_http_client();
+                let e = format_reqwest_error(&e);
                 logl!("[tauri][api] domain fetch error url={} err={}", url, e);
+                last_err = Some(format!("fetch failed: {e}"));
                 continue;
             }
         };
@@ -2047,10 +2071,16 @@ async fn fetch_api_domain_list() -> Result<Vec<String>, String> {
             );
             continue;
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("read response body failed: {e}"))?;
+        let body = match resp.text().await {
+            Ok(body) => body,
+            Err(e) => {
+                reset_http_client();
+                let e = format_reqwest_error(&e);
+                logl!("[tauri][api] domain fetch read error url={} err={}", url, e);
+                last_err = Some(format!("read response body failed: {e}"));
+                continue;
+            }
+        };
         let cleaned = strip_leading_non_ascii(&body);
         let mut list = Vec::new();
         match decode_domain_server_payload(cleaned) {
@@ -2090,13 +2120,42 @@ async fn fetch_api_domain_list() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 async fn api_api_domain_fetch() -> Result<Vec<String>, String> {
+    reset_http_client();
     let list = fetch_api_domain_list().await?;
     update_api_domain_cache(list.clone())?;
     Ok(list)
 }
 
+async fn maybe_refresh_domains_after_all_failed() -> bool {
+    let now = now_unix_ms() as u64;
+    let last = LAST_AUTO_DOMAIN_REFRESH_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < AUTO_DOMAIN_REFRESH_COOLDOWN_MS
+        || LAST_AUTO_DOMAIN_REFRESH_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return false;
+    }
+
+    reset_http_client();
+    match fetch_api_domain_list().await {
+        Ok(list) if !list.is_empty() => match update_api_domain_cache(list) {
+            Ok(()) => true,
+            Err(e) => {
+                logl!("[tauri][api] auto domain cache update failed: {e}");
+                false
+            }
+        },
+        Ok(_) => false,
+        Err(e) => {
+            logl!("[tauri][api] auto domain refresh failed: {e}");
+            false
+        }
+    }
+}
+
 fn is_auth_expired_api_error(api_code: i64, msg: &str) -> bool {
-    if matches!(api_code, 401 | 403) {
+    if api_code == 401 {
         return true;
     }
 
@@ -2132,12 +2191,15 @@ fn is_auth_expired_api_error(api_code: i64, msg: &str) -> bool {
 
 fn api_error(status: reqwest::StatusCode, api_code: i64, msg: impl AsRef<str>) -> String {
     let msg = msg.as_ref();
-    let effective_status =
-        if matches!(status.as_u16(), 401 | 403) || is_auth_expired_api_error(api_code, msg) {
-            401
-        } else {
-            status.as_u16()
-        };
+    let effective_status = if status.as_u16() == 401 || is_auth_expired_api_error(api_code, msg) {
+        401
+    } else {
+        status.as_u16()
+    };
+    // The frontend treats structured 403 codes as expired sessions.
+    if effective_status != 401 && (effective_status == 403 || api_code == 403) {
+        return format!("HTTP {effective_status} (API {api_code}): {msg}");
+    }
     format!(
         "HTTP_STATUS={};API_CODE={};{}",
         effective_status, api_code, msg
@@ -2148,10 +2210,13 @@ fn api_error(status: reqwest::StatusCode, api_code: i64, msg: impl AsRef<str>) -
 mod tests {
     use super::*;
 
+    static HTTP_CLIENT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn http_client_reuses_connection_for_unchanged_proxy() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+        let _guard = HTTP_CLIENT_TEST_LOCK.lock().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2199,6 +2264,20 @@ mod tests {
     }
 
     #[test]
+    fn reset_http_client_clears_cache_until_next_request() {
+        let _guard = HTTP_CLIENT_TEST_LOCK.lock().unwrap();
+        http_client().unwrap();
+        let cache = HTTP_CLIENT_CACHE.get().unwrap();
+        assert!(cache.lock().unwrap().is_some());
+
+        reset_http_client();
+        assert!(cache.lock().unwrap().is_none());
+
+        http_client().unwrap();
+        assert!(cache.lock().unwrap().is_some());
+    }
+
+    #[test]
     fn detects_chinese_auth_expired_messages() {
         assert!(is_auth_expired_api_error(200, "请先登录"));
         assert!(is_auth_expired_api_error(200, "登录态无效"));
@@ -2214,8 +2293,36 @@ mod tests {
 
     #[test]
     fn api_error_normalizes_auth_expired_to_401() {
-        let err = api_error(reqwest::StatusCode::OK, 200, "请先登录");
-        assert!(err.starts_with("HTTP_STATUS=401;API_CODE=200;"));
+        use reqwest::StatusCode;
+        assert_eq!(
+            api_error(StatusCode::UNAUTHORIZED, 200, "unauthorized"),
+            "HTTP_STATUS=401;API_CODE=200;unauthorized"
+        );
+        assert_eq!(
+            api_error(StatusCode::OK, 401, "unauthorized"),
+            "HTTP_STATUS=401;API_CODE=401;unauthorized"
+        );
+        assert_eq!(
+            api_error(StatusCode::OK, 200, "请先登录"),
+            "HTTP_STATUS=401;API_CODE=200;请先登录"
+        );
+        assert_eq!(
+            api_error(StatusCode::FORBIDDEN, 403, "token expired"),
+            "HTTP_STATUS=401;API_CODE=403;token expired"
+        );
+    }
+
+    #[test]
+    fn api_error_keeps_403_without_auth_markers() {
+        use reqwest::StatusCode;
+        assert_eq!(
+            api_error(StatusCode::FORBIDDEN, 200, "Cloudflare"),
+            "HTTP 403 (API 200): Cloudflare"
+        );
+        assert_eq!(
+            api_error(StatusCode::OK, 403, "rate limited"),
+            "HTTP 200 (API 403): rate limited"
+        );
     }
 
     #[test]
@@ -2225,119 +2332,167 @@ mod tests {
     }
 }
 
+async fn request_api(
+    operation: &str,
+    build_request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+    mut session_cookies: Option<&mut HashMap<String, String>>,
+) -> Result<(String, ApiEnvelope, i64), String> {
+    let token_secret =
+        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
+    let mut last_err = None;
+
+    for pass in 0..2 {
+        let mut client = http_client()?;
+        let candidates = api_base_candidates();
+
+        for (pos, base) in candidates.iter().enumerate() {
+            let has_next = pos + 1 < candidates.len();
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| format!("system time error: {e}"))?
+                .as_secs() as i64;
+            let token = md5_hex(&format!("{ts}{token_secret}"));
+            let resp = match build_request(&client, base)
+                .header("tokenparam", format!("{ts},{JM_HEADER_VER}"))
+                .header("token", token)
+                .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43")
+                .header("accept-encoding", "identity")
+                .header("version", JM_APP_VERSION)
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    reset_http_client();
+                    let msg = format!("request failed: {}", format_reqwest_error(&e));
+                    if !should_retry_error(&e) {
+                        return Err(msg);
+                    }
+                    logl!("[tauri][api] {operation} base={base} err={msg}");
+                    last_err = Some(msg);
+                    if has_next {
+                        client = http_client()?;
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let status = resp.status();
+            if !status.is_success() && should_retry_status(status) {
+                last_err = Some(format!(
+                    "HTTP {}（服务暂时不可用，请稍后重试）",
+                    status.as_u16()
+                ));
+                logl!("[tauri][api] {operation} base={base} status={status}");
+                continue;
+            }
+
+            let cookies = session_cookies.is_some().then(|| {
+                resp.cookies()
+                    .map(|c| (c.name().to_string(), c.value().to_string()))
+                    .collect()
+            });
+            let body_bytes = match resp.bytes().await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    reset_http_client();
+                    let msg = format!("failed reading response body: {}", format_reqwest_error(&e));
+                    logl!("[tauri][api] {operation} base={base} err={msg}");
+                    last_err = Some(msg);
+                    if has_next {
+                        client = http_client()?;
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let parsed = match serde_json::from_slice::<ApiEnvelope>(&body_bytes) {
+                Ok(env) if env.code != 200 || status == reqwest::StatusCode::UNAUTHORIZED => {
+                    let msg = if !env.error_msg.is_empty() {
+                        env.error_msg
+                    } else if !env.message.is_empty() {
+                        env.message
+                    } else {
+                        format!("request failed, code={}, http_status={status}", env.code)
+                    };
+                    logl!(
+                        "[tauri][api] {operation} base={base} status={status} api_code={} msg={msg:?}",
+                        env.code
+                    );
+                    return Err(api_error(status, env.code, msg));
+                }
+                parsed => parsed,
+            };
+
+            let preview = String::from_utf8_lossy(&body_bytes)
+                .chars()
+                .take(300)
+                .collect::<String>();
+            if should_retry_body(&preview) {
+                let msg = "body indicates invalid domain";
+                logl!("[tauri][api] {operation} base={base} status={status} err={msg}");
+                last_err = Some(msg.to_string());
+                continue;
+            }
+
+            let env = match parsed {
+                Ok(env) => env,
+                Err(e) => {
+                    let msg = if !status.is_success() {
+                        format!("HTTP {}（接口响应异常）", status.as_u16())
+                    } else {
+                        format!("invalid json response: {e}")
+                    };
+                    logl!("[tauri][api] {operation} base={base} status={status} err={msg}");
+                    last_err = Some(msg);
+                    continue;
+                }
+            };
+
+            if let (Some(target), Some(cookies)) = (session_cookies.as_deref_mut(), cookies) {
+                *target = cookies;
+            }
+            return Ok((base.clone(), env, ts));
+        }
+
+        if pass != 0 || !maybe_refresh_domains_after_all_failed().await {
+            break;
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+}
+
+async fn request_api_json(
+    operation: &str,
+    cookies: &HashMap<String, String>,
+    build_request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+) -> Result<serde_json::Value, String> {
+    let cookie = cookie_header(cookies);
+    let (base, env, ts) = request_api(
+        operation,
+        |client, base| build_request(client, base).header(reqwest::header::COOKIE, cookie.as_str()),
+        None,
+    )
+    .await?;
+
+    let encrypted = env
+        .data
+        .as_str()
+        .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
+    let decrypted = decode_resp_data(encrypted, ts)?;
+    remember_api_base(&base);
+    serde_json::from_str(&decrypted).map_err(|e| format!("parse decrypted json failed: {e}"))
+}
+
 async fn api_get_encrypted(
     path: &str,
     page: String,
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-
-    let client = http_client()?;
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
-        let url = format!(
-            "{}/{}/?page={}",
-            base.trim_end_matches('/'),
-            path.trim_start_matches('/'),
-            page
-        );
-        let resp = match client
-            .get(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
-            )
-            .header("accept-encoding", "identity")
-            .header("version", JM_APP_VERSION)
-            .header(reqwest::header::COOKIE, cookie_header(&cookies))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][api] retry base={} err={:?}", base, msg);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
-            logl!("[tauri][api] retry base={} status={}", base, status);
-            continue;
-        }
-
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-
-        let body_preview = String::from_utf8_lossy(&body_bytes)
-            .chars()
-            .take(300)
-            .collect::<String>();
-        if should_retry_body(&body_preview) && pos + 1 < candidates.len() {
-            let msg = "body indicates invalid domain".to_string();
-            last_err = Some(msg.clone());
-            logl!("[tauri][api] retry base={} body_hint", base);
-            continue;
-        }
-
-        let env: ApiEnvelope = serde_json::from_slice(&body_bytes).map_err(|e| {
-            format!(
-                "invalid json response: status={status}, err={e}, body_preview={:?}",
-                body_preview
-            )
-        })?;
-
-        if env.code != 200 {
-            let msg = if !env.error_msg.is_empty() {
-                env.error_msg
-            } else if !env.message.is_empty() {
-                env.message
-            } else {
-                format!("request failed, code={}, http_status={}", env.code, status)
-            };
-            logl!(
-                "[tauri][api] error path={} http_status={} api_code={} base={:?} msg={:?}",
-                path,
-                status,
-                env.code,
-                base,
-                msg
-            );
-            return Err(api_error(status, env.code, msg));
-        }
-
-        let encrypted = env
-            .data
-            .as_str()
-            .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-        let decrypted = decode_resp_data(encrypted, ts)?;
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
-        return serde_json::from_str(&decrypted)
-            .map_err(|e| format!("parse decrypted json failed: {e}"));
-    }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+    api_get_encrypted_with_query(path, Some(format!("page={page}")), cookies).await
 }
 
 async fn api_get_encrypted_with_query(
@@ -2345,124 +2500,22 @@ async fn api_get_encrypted_with_query(
     query: Option<String>,
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-
-    let client = http_client()?;
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
+    request_api_json(path, &cookies, |client, base| {
         let mut url = format!(
             "{}/{}",
             base.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-
-        if let Some(q) = query.clone() {
-            if !q.is_empty() {
-                if !url.ends_with('/') {
-                    url.push('/');
-                }
-                url.push('?');
-                url.push_str(&q);
+        if let Some(q) = query.as_deref().filter(|q| !q.is_empty()) {
+            if !url.ends_with('/') {
+                url.push('/');
             }
+            url.push('?');
+            url.push_str(q);
         }
-
-        let resp = match client
-            .get(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
-            )
-            .header("accept-encoding", "identity")
-            .header("version", JM_APP_VERSION)
-            .header(reqwest::header::COOKIE, cookie_header(&cookies))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][api] retry base={} err={:?}", base, msg);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
-            logl!("[tauri][api] retry base={} status={}", base, status);
-            continue;
-        }
-
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-
-        let body_preview = String::from_utf8_lossy(&body_bytes)
-            .chars()
-            .take(300)
-            .collect::<String>();
-        if should_retry_body(&body_preview) && pos + 1 < candidates.len() {
-            let msg = "body indicates invalid domain".to_string();
-            last_err = Some(msg.clone());
-            logl!("[tauri][api] retry base={} body_hint", base);
-            continue;
-        }
-
-        let env: ApiEnvelope = serde_json::from_slice(&body_bytes).map_err(|e| {
-            format!(
-                "invalid json response: status={status}, err={e}, body_preview={:?}",
-                body_preview
-            )
-        })?;
-
-        if env.code != 200 {
-            let msg = if !env.error_msg.is_empty() {
-                env.error_msg
-            } else if !env.message.is_empty() {
-                env.message
-            } else {
-                format!("request failed, code={}, http_status={}", env.code, status)
-            };
-            logl!(
-                "[tauri][api] error path={} http_status={} api_code={} base={:?} msg={:?}",
-                path,
-                status,
-                env.code,
-                base,
-                msg
-            );
-            return Err(api_error(status, env.code, msg));
-        }
-
-        let encrypted = env
-            .data
-            .as_str()
-            .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-        let decrypted = decode_resp_data(encrypted, ts)?;
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
-        return serde_json::from_str(&decrypted)
-            .map_err(|e| format!("parse decrypted json failed: {e}"));
-    }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+        client.get(url)
+    })
+    .await
 }
 
 async fn api_post_encrypted(
@@ -2470,258 +2523,50 @@ async fn api_post_encrypted(
     form: &[(&str, &str)],
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-
-    let client = http_client()?;
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
+    request_api_json(path, &cookies, |client, base| {
         let url = format!(
             "{}/{}",
             base.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-
-        let resp = match client
-            .post(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
-            )
-            .header("accept-encoding", "identity")
-            .header("version", JM_APP_VERSION)
-            .header(reqwest::header::COOKIE, cookie_header(&cookies))
-            .form(form)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][api] retry base={} err={:?}", base, msg);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
-            logl!("[tauri][api] retry base={} status={}", base, status);
-            continue;
-        }
-
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-
-        let body_preview = String::from_utf8_lossy(&body_bytes)
-            .chars()
-            .take(300)
-            .collect::<String>();
-        if should_retry_body(&body_preview) && pos + 1 < candidates.len() {
-            let msg = "body indicates invalid domain".to_string();
-            last_err = Some(msg.clone());
-            logl!("[tauri][api] retry base={} body_hint", base);
-            continue;
-        }
-
-        let env: ApiEnvelope = serde_json::from_slice(&body_bytes).map_err(|e| {
-            format!(
-                "invalid json response: status={status}, err={e}, body_preview={:?}",
-                body_preview
-            )
-        })?;
-
-        if env.code != 200 {
-            let msg = if !env.error_msg.is_empty() {
-                env.error_msg
-            } else if !env.message.is_empty() {
-                env.message
-            } else {
-                format!("request failed, code={}, http_status={}", env.code, status)
-            };
-            logl!(
-                "[tauri][api] error path={} http_status={} api_code={} base={:?} msg={:?}",
-                path,
-                status,
-                env.code,
-                base,
-                msg
-            );
-            return Err(api_error(status, env.code, msg));
-        }
-
-        let encrypted = env
-            .data
-            .as_str()
-            .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-        let decrypted = decode_resp_data(encrypted, ts)?;
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
-        return serde_json::from_str(&decrypted)
-            .map_err(|e| format!("parse decrypted json failed: {e}"));
-    }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+        client.post(url).form(form)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn login(username: String, password: String) -> Result<LoginResult, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
+    let mut cookies = HashMap::new();
+    let (base, env, ts) = request_api(
+        "login",
+        |client, base| {
+            client
+                .post(format!("{}/login", base.trim_end_matches('/')))
+                .form(&[
+                    ("username", username.as_str()),
+                    ("password", password.as_str()),
+                ])
+        },
+        Some(&mut cookies),
+    )
+    .await?;
 
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
+    let data_b64 = env
+        .data
+        .as_str()
+        .ok_or_else(|| "missing response data".to_string())?;
+    let decrypted = decode_resp_data(data_b64, ts)?;
+    let user: ApiUserInfo =
+        serde_json::from_str(&decrypted).map_err(|e| format!("parse user data failed: {e}"))?;
 
-    let client = http_client()?;
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    // Overall budget for the domain sweep. Each attempt now fails fast, but with
-    // several dead domains the sum could still outlast the caller's patience;
-    // this keeps `login` inside the window the UI waits on.
-    let deadline = Instant::now() + Duration::from_secs(20);
-
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
-        if Instant::now() >= deadline {
-            logl!("[tauri][login] sweep budget exhausted after {} candidate(s)", pos);
-            break;
+    remember_api_base(&base);
+    if let Ok(mut cfg) = config_state().lock() {
+        cfg.session_cookies = cookies.clone();
+        if let Err(e) = save_config_to_disk(&cfg) {
+            logl!("[tauri][login] save cookies failed: {e}");
         }
-        let url = format!("{}/login", base.trim_end_matches('/'));
-
-        let resp = match client
-            .post(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43")
-            .header("accept-encoding", "identity")
-            .header("version", JM_APP_VERSION)
-            .form(&[("username", username.as_str()), ("password", password.as_str())])
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][login] retry base={} err={:?}", base, msg);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        let status = resp.status();
-        let headers = resp.headers().clone();
-
-        let mut cookies = HashMap::new();
-        for c in resp.cookies() {
-            cookies.insert(c.name().to_string(), c.value().to_string());
-        }
-
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-
-        let body_preview = String::from_utf8_lossy(&body_bytes)
-            .chars()
-            .take(500)
-            .collect::<String>();
-
-        logl!(
-            "[tauri][login] status={} url={} content-type={:?} content-encoding={:?} body_len={} body_preview={:?}",
-            status,
-            url,
-            headers.get(reqwest::header::CONTENT_TYPE),
-            headers.get(reqwest::header::CONTENT_ENCODING),
-            body_bytes.len(),
-            body_preview
-        );
-
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
-            logl!("[tauri][login] retry base={} status={}", base, status);
-            continue;
-        }
-        if should_retry_body(&body_preview) && pos + 1 < candidates.len() {
-            let msg = "body indicates invalid domain".to_string();
-            last_err = Some(msg.clone());
-            logl!("[tauri][login] retry base={} body_hint", base);
-            continue;
-        }
-
-        let body: ApiLoginResponse = match serde_json::from_slice(&body_bytes) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                // A captive portal / block page answers 200 with HTML, so "not
-                // JSON" means the base is wrong, not the password. Try the next
-                // candidate instead of failing the whole login (which used to
-                // wipe the saved credentials on the frontend).
-                let msg = format!(
-                    "invalid json response: status={status}, err={e}, body_preview={:?}",
-                    body_preview
-                );
-                last_err = Some(msg.clone());
-                if pos + 1 < candidates.len() {
-                    logl!("[tauri][login] retry base={} err=invalid json", base);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        if body.code != 200 {
-            let msg = if !body.error_msg.is_empty() {
-                body.error_msg
-            } else if !body.message.is_empty() {
-                body.message
-            } else {
-                format!("login failed, code={}", body.code)
-            };
-            return Err(msg);
-        }
-
-        let data_b64 = body
-            .data
-            .ok_or_else(|| "missing response data".to_string())?;
-        let decrypted = decode_resp_data(&data_b64, ts)?;
-        let user: ApiUserInfo =
-            serde_json::from_str(&decrypted).map_err(|e| format!("parse user data failed: {e}"))?;
-
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
-        if let Ok(mut cfg) = config_state().lock() {
-            cfg.session_cookies = cookies.clone();
-            if let Err(e) = save_config_to_disk(&cfg) {
-                logl!("[tauri][login] save cookies failed: {e}");
-            }
-        }
-        return Ok(LoginResult { user, cookies });
     }
-
-    Err(last_err.unwrap_or_else(|| "login failed".to_string()))
+    Ok(LoginResult { user, cookies })
 }
 
 #[tauri::command]
@@ -3225,21 +3070,26 @@ async fn api_cover_cache(url: String, app: tauri::AppHandle) -> Result<String, S
     }
 
     std::fs::create_dir_all(&cover_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let client = http_client()?;
     let mut last_err = None::<String>;
     for attempt in 0..2 {
+        let client = http_client()?;
         let resp = client
             .get(&url)
             .timeout(Duration::from_secs(8))
             .send()
             .await;
         let bytes = match resp {
-            Ok(resp) if resp.status().is_success() => resp
-                .bytes()
-                .await
-                .map_err(|e| format!("read body failed: {e}")),
+            Ok(resp) if resp.status().is_success() => resp.bytes().await.map_err(|e| {
+                reset_http_client();
+                format!("read body failed: {}", format_reqwest_error(&e))
+            }),
             Ok(resp) => Err(format!("http status {}", resp.status().as_u16())),
-            Err(e) => Err(format!("request failed: {e}")),
+            Err(e) => {
+                if should_retry_error(&e) {
+                    reset_http_client();
+                }
+                Err(format!("request failed: {}", format_reqwest_error(&e)))
+            }
         };
         match bytes {
             Ok(bytes) => {
@@ -3295,21 +3145,7 @@ async fn api_search(
     page: String,
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-
-    let client = http_client()?;
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
+    request_api_json("search", &cookies, |client, base| {
         let mut url = format!(
             "{}/search/?search_query={}&o={}",
             base.trim_end_matches('/'),
@@ -3319,93 +3155,9 @@ async fn api_search(
         if page.trim() != "1" && !page.trim().is_empty() {
             url.push_str(&format!("&page={}", urlencoding::encode(page.trim())));
         }
-
-        let resp = match client
-            .get(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
-            )
-            .header("accept-encoding", "identity")
-            .header("version", JM_APP_VERSION)
-            .header(reqwest::header::COOKIE, cookie_header(&cookies))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][search] retry base={} err={:?}", base, msg);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
-            logl!("[tauri][search] retry base={} status={}", base, status);
-            continue;
-        }
-
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-
-        let body_preview = String::from_utf8_lossy(&body_bytes)
-            .chars()
-            .take(300)
-            .collect::<String>();
-        if should_retry_body(&body_preview) && pos + 1 < candidates.len() {
-            let msg = "body indicates invalid domain".to_string();
-            last_err = Some(msg.clone());
-            logl!("[tauri][search] retry base={} body_hint", base);
-            continue;
-        }
-
-        let env: ApiEnvelope = serde_json::from_slice(&body_bytes).map_err(|e| {
-            format!(
-                "invalid json response: status={status}, err={e}, body_preview={:?}",
-                body_preview
-            )
-        })?;
-
-        if env.code != 200 {
-            let msg = if !env.error_msg.is_empty() {
-                env.error_msg
-            } else if !env.message.is_empty() {
-                env.message
-            } else {
-                format!("request failed, code={}, http_status={}", env.code, status)
-            };
-            logl!(
-                "[tauri][search] error http_status={} api_code={} base={:?} msg={:?}",
-                status,
-                env.code,
-                base,
-                msg
-            );
-            return Err(api_error(status, env.code, msg));
-        }
-
-        let encrypted = env
-            .data
-            .as_str()
-            .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-        let decrypted = decode_resp_data(encrypted, ts)?;
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
-        return serde_json::from_str(&decrypted)
-            .map_err(|e| format!("parse decrypted json failed: {e}"));
-    }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+        client.get(url)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3413,133 +3165,38 @@ async fn api_album(
     id: String,
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-
-    let client = http_client()?;
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
-        let url = format!("{}/album/?comicName=&id={}", base.trim_end_matches('/'), id);
-
-        let resp = match client
-            .get(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
-            )
-            .header("accept-encoding", "identity")
-            .header("version", JM_APP_VERSION)
-            .header(reqwest::header::COOKIE, cookie_header(&cookies))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][album] retry base={} err={:?}", base, msg);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
-            logl!("[tauri][album] retry base={} status={}", base, status);
-            continue;
-        }
-
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-
-        let body_preview = String::from_utf8_lossy(&body_bytes)
-            .chars()
-            .take(300)
-            .collect::<String>();
-        if should_retry_body(&body_preview) && pos + 1 < candidates.len() {
-            let msg = "body indicates invalid domain".to_string();
-            last_err = Some(msg.clone());
-            logl!("[tauri][album] retry base={} body_hint", base);
-            continue;
-        }
-
-        let env: ApiEnvelope = serde_json::from_slice(&body_bytes).map_err(|e| {
-            format!(
-                "invalid json response: status={status}, err={e}, body_preview={:?}",
-                body_preview
-            )
-        })?;
-
-        if env.code != 200 {
-            let msg = if !env.error_msg.is_empty() {
-                env.error_msg
-            } else if !env.message.is_empty() {
-                env.message
-            } else {
-                format!("request failed, code={}, http_status={}", env.code, status)
-            };
-            logl!(
-                "[tauri][album] error http_status={} api_code={} base={:?} msg={:?}",
-                status,
-                env.code,
-                base,
-                msg
-            );
-            return Err(api_error(status, env.code, msg));
-        }
-
-        let encrypted = env
-            .data
-            .as_str()
-            .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-        let decrypted = decode_resp_data(encrypted, ts)?;
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
-        let album: serde_json::Value = serde_json::from_str(&decrypted)
-            .map_err(|e| format!("parse decrypted json failed: {e}"))?;
-        if let Some(series) = album.get("series").and_then(|v| v.as_array()) {
-            if let Ok(tree) = read_latest_tree() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                if let Some((latest_id, latest_sort)) = parse_series_latest(series) {
-                    let entry = LatestChapterEntry {
-                        aid: id.clone(),
-                        latest_chapter_id: latest_id,
-                        latest_chapter_sort: latest_sort,
-                        updated_at: now,
-                    };
-                    if let Ok(val) = serde_json::to_vec(&entry) {
-                        let _ = tree.insert(id.as_bytes(), val);
-                        let _ = tree.flush();
-                    }
-                } else {
-                    let _ = tree.remove(id.as_bytes());
+    let album = request_api_json("album", &cookies, |client, base| {
+        client.get(format!(
+            "{}/album/?comicName=&id={}",
+            base.trim_end_matches('/'),
+            id
+        ))
+    })
+    .await?;
+    if let Some(series) = album.get("series").and_then(|v| v.as_array()) {
+        if let Ok(tree) = read_latest_tree() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if let Some((latest_id, latest_sort)) = parse_series_latest(series) {
+                let entry = LatestChapterEntry {
+                    aid: id.clone(),
+                    latest_chapter_id: latest_id,
+                    latest_chapter_sort: latest_sort,
+                    updated_at: now,
+                };
+                if let Ok(val) = serde_json::to_vec(&entry) {
+                    let _ = tree.insert(id.as_bytes(), val);
                     let _ = tree.flush();
                 }
+            } else {
+                let _ = tree.remove(id.as_bytes());
+                let _ = tree.flush();
             }
         }
-        return Ok(album);
     }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+    Ok(album)
 }
 
 #[tauri::command]
@@ -3547,113 +3204,14 @@ async fn api_chapter(
     id: String,
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-
-    let client = http_client()?;
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
-        let url = format!(
+    request_api_json("chapter", &cookies, |client, base| {
+        client.get(format!(
             "{}/chapter/?comicName=&skip=&id={}",
             base.trim_end_matches('/'),
             id
-        );
-
-        let resp = match client
-            .get(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
-            )
-            .header("accept-encoding", "identity")
-            .header("version", JM_APP_VERSION)
-            .header(reqwest::header::COOKIE, cookie_header(&cookies))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][chapter] retry base={} err={:?}", base, msg);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
-            logl!("[tauri][chapter] retry base={} status={}", base, status);
-            continue;
-        }
-
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-
-        let body_preview = String::from_utf8_lossy(&body_bytes)
-            .chars()
-            .take(300)
-            .collect::<String>();
-        if should_retry_body(&body_preview) && pos + 1 < candidates.len() {
-            let msg = "body indicates invalid domain".to_string();
-            last_err = Some(msg.clone());
-            logl!("[tauri][chapter] retry base={} body_hint", base);
-            continue;
-        }
-
-        let env: ApiEnvelope = serde_json::from_slice(&body_bytes).map_err(|e| {
-            format!(
-                "invalid json response: status={status}, err={e}, body_preview={:?}",
-                body_preview
-            )
-        })?;
-
-        if env.code != 200 {
-            let msg = if !env.error_msg.is_empty() {
-                env.error_msg
-            } else if !env.message.is_empty() {
-                env.message
-            } else {
-                format!("request failed, code={}, http_status={}", env.code, status)
-            };
-            logl!(
-                "[tauri][chapter] error http_status={} api_code={} base={:?} msg={:?}",
-                status,
-                env.code,
-                base,
-                msg
-            );
-            return Err(api_error(status, env.code, msg));
-        }
-
-        let encrypted = env
-            .data
-            .as_str()
-            .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-        let decrypted = decode_resp_data(encrypted, ts)?;
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
-        return serde_json::from_str(&decrypted)
-            .map_err(|e| format!("parse decrypted json failed: {e}"));
-    }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+        ))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3732,11 +3290,11 @@ async fn api_chapter_scramble_id(id: String) -> Result<i64, String> {
     let token = md5_hex(&format!("{ts}{token_secret}"));
     let tokenparam = format!("{ts},{JM_HEADER_VER}");
 
-    let client = http_client()?;
     let candidates = api_base_candidates();
     let mut last_err = None;
 
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
+    for base in &candidates {
+        let client = http_client()?;
         let url = format!(
             "{}/chapter_view_template/?id={}&mode=vertical&page=0&app_img_shunt=NaN",
             base.trim_end_matches('/'),
@@ -3757,20 +3315,23 @@ async fn api_chapter_scramble_id(id: String) -> Result<i64, String> {
         {
             Ok(r) => r,
             Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][chapter_scramble] retry base={} err={:?}", base, msg);
-                    continue;
+                reset_http_client();
+                let msg = format!("request failed: {}", format_reqwest_error(&e));
+                if !should_retry_error(&e) {
+                    return Err(msg);
                 }
-                return Err(msg);
+                logl!("[tauri][chapter_scramble] base={base} err={msg}");
+                last_err = Some(msg);
+                continue;
             }
         };
 
         let status = resp.status();
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
+        if !status.is_success() && should_retry_status(status) {
+            last_err = Some(format!(
+                "HTTP {}（服务暂时不可用，请稍后重试）",
+                status.as_u16()
+            ));
             logl!(
                 "[tauri][chapter_scramble] retry base={} status={}",
                 base,
@@ -3779,10 +3340,16 @@ async fn api_chapter_scramble_id(id: String) -> Result<i64, String> {
             continue;
         }
 
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("failed reading response text: {e}"))?;
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(e) => {
+                reset_http_client();
+                let msg = format!("failed reading response text: {}", format_reqwest_error(&e));
+                logl!("[tauri][chapter_scramble] base={base} err={msg}");
+                last_err = Some(msg);
+                continue;
+            }
+        };
 
         if !status.is_success() {
             return Err(format!(
@@ -3793,7 +3360,7 @@ async fn api_chapter_scramble_id(id: String) -> Result<i64, String> {
         }
 
         if let Some(v) = parse_scramble_id(&text) {
-            JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
+            remember_api_base(base);
             return Ok(v);
         }
 
@@ -3802,7 +3369,7 @@ async fn api_chapter_scramble_id(id: String) -> Result<i64, String> {
             base,
             text.chars().take(300).collect::<String>()
         );
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
+        remember_api_base(base);
         return Ok(paths::SCRAMBLE_220980);
     }
 
@@ -4186,115 +3753,16 @@ async fn api_favorites(
     folder_id: String,
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-
-    let client = http_client()?;
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    for (pos, (idx, base)) in candidates.iter().enumerate() {
-        let url = format!(
+    request_api_json("fav", &cookies, |client, base| {
+        client.get(format!(
             "{}/favorite/?page={}&folder_id={}&o={}",
             base.trim_end_matches('/'),
             page,
             folder_id,
             sort
-        );
-
-        let resp = match client
-            .get(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
-            )
-            .header("accept-encoding", "identity")
-            .header("version", JM_APP_VERSION)
-            .header(reqwest::header::COOKIE, cookie_header(&cookies))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("request failed: {e}");
-                last_err = Some(msg.clone());
-                if should_retry_error(&e) && pos + 1 < candidates.len() {
-                    logl!("[tauri][fav] retry base={} err={:?}", base, msg);
-                    continue;
-                }
-                return Err(msg);
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() && should_retry_status(status) && pos + 1 < candidates.len() {
-            let msg = format!("http status {status}");
-            last_err = Some(msg.clone());
-            logl!("[tauri][fav] retry base={} status={}", base, status);
-            continue;
-        }
-
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-
-        let body_preview = String::from_utf8_lossy(&body_bytes)
-            .chars()
-            .take(300)
-            .collect::<String>();
-        if should_retry_body(&body_preview) && pos + 1 < candidates.len() {
-            let msg = "body indicates invalid domain".to_string();
-            last_err = Some(msg.clone());
-            logl!("[tauri][fav] retry base={} body_hint", base);
-            continue;
-        }
-
-        let env: ApiEnvelope = serde_json::from_slice(&body_bytes).map_err(|e| {
-            format!(
-                "invalid json response: status={status}, err={e}, body_preview={:?}",
-                body_preview
-            )
-        })?;
-
-        if env.code != 200 {
-            let msg = if !env.error_msg.is_empty() {
-                env.error_msg
-            } else if !env.message.is_empty() {
-                env.message
-            } else {
-                format!("request failed, code={}, http_status={}", env.code, status)
-            };
-            logl!(
-                "[tauri][fav] error http_status={} api_code={} base={:?} msg={:?}",
-                status,
-                env.code,
-                base,
-                msg
-            );
-            return Err(api_error(status, env.code, msg));
-        }
-
-        let encrypted = env
-            .data
-            .as_str()
-            .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-        let decrypted = decode_resp_data(encrypted, ts)?;
-        JM_API_BASE_INDEX.store(*idx, Ordering::Relaxed);
-        return serde_json::from_str(&decrypted)
-            .map_err(|e| format!("parse decrypted json failed: {e}"));
-    }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+        ))
+    })
+    .await
 }
 
 #[tauri::command]

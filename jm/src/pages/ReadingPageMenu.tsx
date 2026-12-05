@@ -1,85 +1,11 @@
-import { useId, useRef, useState } from "react";
-import { Home, ArrowLeft, ChevronDown, X } from "lucide-react";
+import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronLeft, ChevronRight, Home, List, SlidersHorizontal, X } from "lucide-react";
+import { hasAndroidShell, registerBackHandler } from "../platform/shell";
 import { formatChapterTitle, toNavigationId } from "../reading/navigation";
 import type { ChapterNavItem } from "../reading/navigation";
-
-function ChapterNavBar(props: {
-  chapters: ChapterNavItem[];
-  chapterId: string;
-  onOpenChapter: (chapterId: string, chapterTitle: string) => void;
-}) {
-  const [directoryOpen, setDirectoryOpen] = useState(false);
-  const directoryId = useId();
-  if (props.chapters.length <= 1) return null;
-  const list = props.chapters;
-  const currentId = props.chapterId;
-  const curIdx = list.findIndex((c) => toNavigationId(c.id) === currentId);
-  const prev = curIdx > 0 ? list[curIdx - 1] : null;
-  const next = curIdx >= 0 && curIdx < list.length - 1 ? list[curIdx + 1] : null;
-  return (
-    <div className="mt-4 w-full">
-      <div className="flex items-center justify-between gap-2">
-        <button
-          type="button"
-          className="h-10 min-w-0 flex-1 truncate rounded-pill border border-zinc-300 px-2 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-50"
-          disabled={!prev}
-          onClick={() => {
-            if (!prev) return;
-            props.onOpenChapter(toNavigationId(prev.id), formatChapterTitle(prev));
-          }}
-        >
-          上一话{prev ? ` · ${formatChapterTitle(prev)}` : ""}
-        </button>
-        <button
-          type="button"
-          className="inline-flex h-10 flex-none items-center gap-1 rounded-pill border border-zinc-300 px-2 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50"
-          aria-expanded={directoryOpen}
-          aria-controls={directoryId}
-          onClick={() => setDirectoryOpen((open) => !open)}
-        >
-          目录（共 {list.length} 话）
-          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${directoryOpen ? "rotate-180" : ""}`} />
-        </button>
-        <button
-          type="button"
-          className="h-10 min-w-0 flex-1 truncate rounded-pill border border-zinc-300 px-2 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-50"
-          disabled={!next}
-          onClick={() => {
-            if (!next) return;
-            props.onOpenChapter(toNavigationId(next.id), formatChapterTitle(next));
-          }}
-        >
-          下一话{next ? ` · ${formatChapterTitle(next)}` : ""}
-        </button>
-      </div>
-      <ul id={directoryId} hidden={!directoryOpen} className="mt-2 max-h-[min(30dvh,14rem)] overflow-y-auto rounded-lg border border-zinc-200 bg-white p-1">
-        {directoryOpen && list.map((chapter) => {
-          const id = toNavigationId(chapter.id);
-          const title = formatChapterTitle(chapter);
-          const selected = id === currentId;
-          return (
-            <li key={id}>
-              <button
-                type="button"
-                aria-current={selected ? "true" : undefined}
-                className={`w-full rounded-md px-3 py-2 text-left text-sm ${selected ? "bg-accent/10 font-semibold text-accent" : "text-zinc-700 hover:bg-zinc-50"}`}
-                onClick={() => {
-                  setDirectoryOpen(false);
-                  props.onOpenChapter(id, title);
-                }}
-              >
-                {title}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-    </div>
-  );
-}
+import { MAX_WHEEL_MULTIPLIER, MIN_WHEEL_MULTIPLIER } from "../settings/userSettings";
 
 type ReadingPageMenuProps = {
-  visible: boolean;
   chapterTitle: string;
   chapters: ChapterNavItem[];
   chapterId: string;
@@ -90,7 +16,6 @@ type ReadingPageMenuProps = {
   onGoHome: () => void;
   onBack: () => void;
   backLabel?: string;
-  onClose: () => void;
   localScale: number | null;
   effectiveScale: number;
   minScalePercent: number;
@@ -101,9 +26,11 @@ type ReadingPageMenuProps = {
   onLocalScaleFollow: () => void;
   wheelMultiplier: number;
   onWheelMultiplierChange: (value: number) => void;
-  continuousReading: boolean;
-  onContinuousReadingChange: (enabled: boolean) => void;
 };
+
+const dockButton =
+  "flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-700 hover:bg-zinc-100/70 disabled:opacity-50";
+const pageCounter = "shrink-0 px-1 text-[11px] font-medium tabular-nums text-zinc-700";
 
 function PageProgress(props: { page: number; total: number; onJump: (page: number) => void }) {
   const [draft, setDraft] = useState<number | null>(null);
@@ -114,8 +41,7 @@ function PageProgress(props: { page: number; total: number; onJump: (page: numbe
     setDraft(null);
   };
   return (
-    <label className="mt-3 block text-sm font-medium text-zinc-900">
-      <span className="tabular-nums">第 {page} / {props.total} 页</span>
+    <>
       <input
         type="range"
         min={1}
@@ -123,7 +49,7 @@ function PageProgress(props: { page: number; total: number; onJump: (page: numbe
         value={page}
         aria-label="跳转页码"
         aria-valuetext={`第 ${page} / ${props.total} 页`}
-        className="mt-1 block w-full touch-none accent-accent"
+        className="h-6 min-w-0 flex-1 touch-none accent-accent"
         onPointerDown={(event) => {
           if (!event.isPrimary || event.button !== 0) return;
           pointerId.current = event.pointerId;
@@ -143,109 +69,195 @@ function PageProgress(props: { page: number; total: number; onJump: (page: numbe
         onPointerCancel={clearDraft}
         onLostPointerCapture={clearDraft}
       />
-    </label>
+      <span className={pageCounter}>{page}/{props.total}</span>
+    </>
   );
 }
 
 export default function ReadingPageMenu(props: ReadingPageMenuProps) {
+  const [openPopover, setOpenPopover] = useState<"directory" | "display" | null>(null);
+  const dockRef = useRef<HTMLDivElement | null>(null);
+  const popoverTrigger = useRef<HTMLButtonElement | null>(null);
+  const directoryId = useId();
+  const displayId = useId();
+  const directoryOpen = openPopover === "directory";
+  const displayOpen = openPopover === "display";
+  const closePopover = useCallback(() => {
+    setOpenPopover(null);
+    popoverTrigger.current?.focus({ preventScroll: true });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!openPopover) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !dockRef.current?.contains(event.target)) {
+        setOpenPopover(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      closePopover();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    const unregisterBack = registerBackHandler(() => {
+      closePopover();
+      return true;
+    });
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      unregisterBack();
+    };
+  }, [closePopover, openPopover]);
+
+  const currentIndex = props.chapters.findIndex((chapter) => toNavigationId(chapter.id) === props.chapterId);
+  const prev = currentIndex > 0 ? props.chapters[currentIndex - 1] : undefined;
+  const next = currentIndex >= 0 ? props.chapters[currentIndex + 1] : undefined;
+  const chapterTitle = props.chapterTitle || "阅读中";
+  const backLabel = props.backLabel ?? "返回详情";
+  const togglePopover = (popover: "directory" | "display", trigger: HTMLButtonElement) => {
+    popoverTrigger.current = trigger;
+    setOpenPopover((current) => (current === popover ? null : popover));
+  };
+  const openChapter = (chapter: ChapterNavItem) => {
+    if (openPopover) closePopover();
+    props.onOpenChapter(toNavigationId(chapter.id), formatChapterTitle(chapter));
+  };
+
   return (
-    <div
-      inert={!props.visible}
-      className={[
-        "jm-sheet-bottom fixed left-0 right-0 bottom-0 z-50 transition-all duration-200",
-        props.visible
-          ? "pointer-events-auto translate-y-0 opacity-100"
-          : "pointer-events-none translate-y-2 opacity-0",
-      ].join(" ")}
-    >
-      <div className="mx-auto w-full min-w-0 max-w-[900px]" onClick={(e) => e.stopPropagation()}>
-        <div className="glass relative max-h-[calc(100dvh-var(--safe-area-top,0px)-var(--safe-area-bottom,0px)-2rem)] overflow-y-auto rounded-2xl p-4">
-          <button
-            type="button"
-            className="absolute right-3 top-3 rounded-full p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-700 sm:hidden"
-            onClick={(ev) => {
-              ev.stopPropagation();
-              props.onClose();
-            }}
-          >
-            <X className="h-4 w-4" />
+    <div className="jm-sheet-bottom pointer-events-none fixed inset-x-0 z-40 pb-2 pl-[calc(var(--safe-area-left,0px)+0.75rem)] pr-[calc(var(--safe-area-right,0px)+0.75rem)]">
+      <div
+        ref={dockRef}
+        className="pointer-events-auto relative mx-auto w-full max-w-[900px]"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <nav aria-label="阅读导航" className="glass glass-nav flex h-11 items-center gap-1.5 rounded-full px-2 shadow-lg">
+          <button type="button" className={dockButton} aria-label={backLabel} title={backLabel} onClick={props.onBack}>
+            <ArrowLeft className="h-4 w-4" />
           </button>
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-col">
-              <div className="text-base font-semibold text-zinc-900">阅读</div>
-              <div className="text-sm text-zinc-600">{props.chapterTitle}</div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
-              <button
-                type="button"
-                className="flex h-9 items-center justify-center rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  props.onGoHome();
-                }}
-              >
-                <span className="inline-flex items-center gap-1">
-                  <Home className="h-4 w-4" />
-                  返回主页
-                </span>
-              </button>
-              <button
-                type="button"
-                className="flex h-9 items-center justify-center rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  props.onBack();
-                }}
-              >
-                <span className="inline-flex items-center gap-1">
-                  <ArrowLeft className="h-4 w-4" />
-                  {props.backLabel ?? "返回详情"}
-                </span>
-              </button>
-            </div>
-          </div>
+          <button type="button" className={dockButton} aria-label="返回主页" title="返回主页" onClick={props.onGoHome}>
+            <Home className="h-4 w-4" />
+          </button>
+
           {props.total > 1 ? (
             <PageProgress key={props.chapterId} page={props.page} total={props.total} onJump={props.onPageJump} />
+          ) : (
+            <>
+              <span title={chapterTitle} className="min-w-0 flex-1 truncate text-center text-xs font-medium text-zinc-700">
+                {chapterTitle}
+              </span>
+              {props.total === 1 ? <span className={pageCounter}>1/1</span> : null}
+            </>
+          )}
+
+          {props.chapters.length > 1 ? (
+            <>
+              <button
+                type="button"
+                className={dockButton}
+                disabled={!prev}
+                aria-label="上一话"
+                title="上一话"
+                onClick={() => prev && openChapter(prev)}
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                className={dockButton}
+                aria-label="目录"
+                title="目录"
+                aria-expanded={directoryOpen}
+                aria-controls={directoryOpen ? directoryId : undefined}
+                onClick={(event) => togglePopover("directory", event.currentTarget)}
+              >
+                <List className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                className={dockButton}
+                disabled={!next}
+                aria-label="下一话"
+                title="下一话"
+                onClick={() => next && openChapter(next)}
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </>
           ) : null}
-          <ChapterNavBar
-            chapters={props.chapters}
-            chapterId={props.chapterId}
-            onOpenChapter={props.onOpenChapter}
-          />
-          <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-md border border-zinc-200 px-3 py-2">
-            <span className="min-w-0">
-              <span className="block text-sm font-medium text-zinc-900">连续阅读</span>
-              <span className="block text-xs text-zinc-500">相邻章节预加载并保留滚动边界</span>
-            </span>
-            <input
-              type="checkbox"
-              checked={props.continuousReading}
-              onChange={(event) => props.onContinuousReadingChange(event.currentTarget.checked)}
-              className="h-4 w-4 flex-none accent-zinc-900"
-            />
-          </label>
-          <div className="mt-3 hidden sm:block">
-            <div className="text-sm text-zinc-700">
-              当前漫画大小（局部）：{" "}
-              <span className="font-medium text-zinc-900">
-                {props.localScale != null ? Math.round(props.localScale * 100) : 100}%
+
+          {!hasAndroidShell() ? (
+            <button
+              type="button"
+              className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-700 hover:bg-zinc-100/70 sm:inline-flex"
+              aria-label="桌面阅读缩放与滚轮"
+              title="桌面阅读缩放与滚轮"
+              aria-expanded={displayOpen}
+              aria-controls={displayOpen ? displayId : undefined}
+              onClick={(event) => togglePopover("display", event.currentTarget)}
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </button>
+          ) : null}
+        </nav>
+
+        {directoryOpen && props.chapters.length > 1 ? (
+          <div
+            id={directoryId}
+            className="glass absolute bottom-full left-0 right-0 mb-2 max-h-[min(42dvh,18rem)] overflow-y-auto overscroll-contain rounded-2xl p-2 shadow-xl"
+          >
+            <div className="flex items-center gap-2 pl-3">
+              <span className="min-w-0 flex-1 truncate text-sm font-semibold text-zinc-900" title={chapterTitle}>
+                {chapterTitle}
               </span>
-              <span className="ml-2 text-xs text-zinc-500">
-                实际 {Math.round(props.effectiveScale * 100)}%
-              </span>
+              <span className="shrink-0 text-xs text-zinc-600">共 {props.chapters.length} 话</span>
+              <button type="button" className={dockButton} aria-label="关闭目录" onClick={closePopover}>
+                <X className="h-4 w-4" />
+              </button>
             </div>
-            <input
-              type="range"
-              min={props.minScalePercent}
-              max={props.maxScalePercent}
-              step={5}
-              value={Math.round((props.localScale ?? 1) * 100)}
-              onChange={(e) => {
-                const v = Number(e.currentTarget.value) / 100;
-                props.onLocalScaleChange(v);
-              }}
-              className="mt-2 w-full"
-            />
+            <ul className="mt-1">
+              {props.chapters.map((chapter) => {
+                const id = toNavigationId(chapter.id);
+                const selected = id === props.chapterId;
+                return (
+                  <li key={id}>
+                    <button
+                      type="button"
+                      aria-current={selected ? "true" : undefined}
+                      className={`w-full rounded-md px-3 py-2 text-left text-sm ${selected ? "bg-accent/[0.12] font-semibold text-accent" : "text-zinc-700 hover:bg-zinc-100/70"}`}
+                      onClick={() => openChapter(chapter)}
+                    >
+                      {formatChapterTitle(chapter)}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ) : null}
+
+        {displayOpen ? (
+          <div
+            id={displayId}
+            className="glass absolute bottom-full right-0 mb-2 hidden w-full max-w-xs rounded-2xl p-4 shadow-xl sm:block"
+          >
+            <label className="block text-sm text-zinc-700">
+              当前漫画大小（局部）：{" "}
+              <span className="font-medium text-zinc-900">{Math.round((props.localScale ?? 1) * 100)}%</span>
+              <span className="ml-2 text-xs text-zinc-500">实际 {Math.round(props.effectiveScale * 100)}%</span>
+              <input
+                type="range"
+                min={props.minScalePercent}
+                max={props.maxScalePercent}
+                step={5}
+                value={Math.round((props.localScale ?? 1) * 100)}
+                aria-label="当前漫画大小"
+                onChange={(event) => props.onLocalScaleChange(event.currentTarget.valueAsNumber / 100)}
+                className="mt-2 block w-full accent-accent"
+              />
+            </label>
             <div className="mt-2 flex items-center gap-2">
               <button
                 type="button"
@@ -262,30 +274,26 @@ export default function ReadingPageMenu(props: ReadingPageMenuProps) {
                 跟随全局
               </button>
             </div>
-          </div>
-
-          <div className="mt-4 hidden sm:block">
-            <div className="text-sm text-zinc-700">
+            <label className="mt-4 block text-sm text-zinc-700">
               滚动倍率（全局）：{" "}
-              <span className="font-medium text-zinc-900">
-                {props.wheelMultiplier.toFixed(1)}x
-              </span>
-            </div>
-            <input
-              type="range"
-              min={1}
-              max={6}
-              step={0.1}
-              value={props.wheelMultiplier}
-              onChange={(e) => props.onWheelMultiplierChange(Number(e.currentTarget.value))}
-              className="mt-2 w-full"
-            />
-            <div className="mt-2 flex items-center gap-2 text-xs text-zinc-500">
-              <div>1.0x</div>
-              <div>6.0x</div>
+              <span className="font-medium text-zinc-900">{props.wheelMultiplier.toFixed(1)}x</span>
+              <input
+                type="range"
+                min={MIN_WHEEL_MULTIPLIER}
+                max={MAX_WHEEL_MULTIPLIER}
+                step={0.1}
+                value={props.wheelMultiplier}
+                aria-label="滚动倍率"
+                onChange={(event) => props.onWheelMultiplierChange(event.currentTarget.valueAsNumber)}
+                className="mt-2 block w-full accent-accent"
+              />
+            </label>
+            <div className="mt-2 flex items-center justify-between text-xs text-zinc-500">
+              <span>{MIN_WHEEL_MULTIPLIER.toFixed(1)}x</span>
+              <span>{MAX_WHEEL_MULTIPLIER.toFixed(1)}x</span>
             </div>
           </div>
-        </div>
+        ) : null}
       </div>
     </div>
   );

@@ -2,6 +2,8 @@ import { useEffect, useRef } from "react";
 
 import Loading from "./Loading";
 
+const AUTO_LOAD_COOLDOWN_MS = 250;
+
 export default function AlbumFeedFooter(props: {
   busy: boolean;
   loaded: number;
@@ -14,16 +16,31 @@ export default function AlbumFeedFooter(props: {
   const { busy, loaded, hasMore, paused, error } = props;
   const endRef = useRef<HTMLDivElement>(null);
   const loadMore = useRef(props.onMore);
+  const nextAutoLoadAt = useRef(0);
   useEffect(() => { loadMore.current = props.onMore; }, [props.onMore]);
 
   useEffect(() => {
     const end = endRef.current;
     if (!end || busy || !hasMore || paused || error) return;
+    let timer: number | undefined;
+    const requestMore = () => {
+      timer = undefined;
+      nextAutoLoadAt.current = performance.now() + AUTO_LOAD_COOLDOWN_MS;
+      loadMore.current();
+    };
     const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) loadMore.current();
+      window.clearTimeout(timer);
+      timer = undefined;
+      if (!entry.isIntersecting) return;
+      const remaining = nextAutoLoadAt.current - performance.now();
+      if (remaining > 0) timer = window.setTimeout(requestMore, Math.ceil(remaining));
+      else requestMore();
     }, { rootMargin: "320px 0px" });
     observer.observe(end);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(timer);
+    };
   }, [busy, error, hasMore, loaded, paused]);
 
   if (busy) return <Loading label="正在加载…" />;

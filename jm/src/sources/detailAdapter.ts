@@ -40,6 +40,9 @@ export type DetailComment = {
   avatar: string;
   content: unknown;
   levelText: string;
+  level?: string;
+  addtime?: string;
+  likes?: string;
   replies: DetailComment[];
 };
 
@@ -171,6 +174,9 @@ function mapJmComments(list: unknown): DetailComment[] {
     avatar: toText(item?.photo),
     content: item?.content ?? "",
     levelText: toText(item?.expinfo?.level_name),
+    level: toText(item?.expinfo?.level),
+    addtime: toText(item?.addtime),
+    likes: toText(item?.likes),
     replies: mapJmComments(item?.replys),
   }));
 }

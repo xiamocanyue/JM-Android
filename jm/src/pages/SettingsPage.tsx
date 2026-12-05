@@ -898,38 +898,8 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
         ) : null}
       </div>
 
-      {/* Android only — both switches drive the native shell, so they are not
-          shown where that shell does not exist. */}
-      {hasAndroidShell() ? (
-        <div className="rounded-lg bg-white p-4">
-          <div className="mb-3 text-sm font-medium text-zinc-900">阅读体验（Android）</div>
-
-          <div className="space-y-3">
-            <SettingsToggleRow
-              label="沉浸式阅读"
-              description="阅读时隐藏状态栏与导航栏；从屏幕边缘上滑可临时唤出"
-              checked={readImmersive}
-              onChange={(enabled) => {
-                setReadImmersiveState(enabled);
-                setReadImmersive(enabled);
-              }}
-            />
-            <SettingsToggleRow
-              label="音量键翻页"
-              description="阅读时用音量键上一页 / 下一页（默认关闭）"
-              checked={readVolumeKeys}
-              onChange={(enabled) => {
-                setReadVolumeKeysState(enabled);
-                setReadVolumeKeys(enabled);
-              }}
-            />
-          </div>
-        </div>
-      ) : null}
-
-      <div className="hidden md:block rounded-lg bg-white p-4">
-        <div className="mb-3 text-sm font-medium text-zinc-900">阅读滚动</div>
-
+      <div className="rounded-lg bg-white p-4">
+        <div className="mb-3 text-sm font-medium text-zinc-900">阅读体验</div>
         <div className="space-y-3">
           <SettingsToggleRow
             label="连续阅读"
@@ -940,7 +910,35 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
               setContinuousReading(enabled);
             }}
           />
+          {hasAndroidShell() ? (
+            <>
+              <SettingsToggleRow
+                label="沉浸式阅读"
+                description="阅读时隐藏状态栏与导航栏；从屏幕边缘上滑可临时唤出"
+                checked={readImmersive}
+                onChange={(enabled) => {
+                  setReadImmersiveState(enabled);
+                  setReadImmersive(enabled);
+                }}
+              />
+              <SettingsToggleRow
+                label="音量键翻页"
+                description="阅读时用音量键上一页 / 下一页（默认关闭）"
+                checked={readVolumeKeys}
+                onChange={(enabled) => {
+                  setReadVolumeKeysState(enabled);
+                  setReadVolumeKeys(enabled);
+                }}
+              />
+            </>
+          ) : null}
+        </div>
+      </div>
 
+      <div className="hidden md:block rounded-lg bg-white p-4">
+        <div className="mb-3 text-sm font-medium text-zinc-900">阅读滚动</div>
+
+        <div className="space-y-3">
           <div className="text-sm text-zinc-700">
             鼠标滚轮滚动倍率：<span className="font-medium text-zinc-900">{wheelMultiplier.toFixed(1)}x</span>
           </div>

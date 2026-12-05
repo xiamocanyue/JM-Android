@@ -11,6 +11,7 @@ import ListViewToggle from "./ListViewToggle";
 import HomeCategoryTags from "./HomeCategoryTags";
 import { usePersistedViewMode } from "../hooks/usePersistedViewMode";
 import { createSearchAdapter } from "../sources/searchAdapter";
+import { parseShareQuery, type ParsedSearchQuery } from "../utils/searchQueryParser";
 import {
   readJsonStorage,
   readStorage,
@@ -44,6 +45,10 @@ const MAX_EMPTY_STREAK = 2;
 
 const SENTINEL_MARGIN_PX = 400;
 
+type SearchBreakdown = Pick<ParsedSearchQuery, "raw" | "coreTitle" | "authors"> & {
+  allowAutoFallback: boolean;
+};
+
 type SearchState = {
   queryInput: string;
   query: string;
@@ -56,7 +61,15 @@ type SearchState = {
   emptyStreak: number;
   exhausted: boolean;
   scrollY: number;
+  parsedQuery: SearchBreakdown | null;
+  autoFallback: boolean;
 };
+
+function searchBreakdown(parsed: ParsedSearchQuery, allowAutoFallback = true): SearchBreakdown | null {
+  if (!parsed.isComplex) return null;
+  const { raw, coreTitle, authors } = parsed;
+  return { raw, coreTitle, authors, allowAutoFallback };
+}
 
 function isSortKey(value: unknown): value is SortKey {
   return typeof value === "string" && value.length > 0;
@@ -111,6 +124,8 @@ function emptyState(sort = loadSort()): SearchState {
     emptyStreak: 0,
     exhausted: false,
     scrollY: 0,
+    parsedQuery: null,
+    autoFallback: false,
   };
 }
 
@@ -125,6 +140,10 @@ function normalizeState(value: unknown): SearchState | null {
   const raw = value as Partial<SearchState>;
   const items = Array.isArray(raw.items) ? raw.items : [];
   const base = emptyState();
+  const shareText = raw.parsedQuery?.raw ?? (raw.parsedQuery === undefined ? raw.query : undefined);
+  const parsedQuery = typeof shareText === "string"
+    ? searchBreakdown(parseShareQuery(shareText), raw.parsedQuery?.allowAutoFallback !== false)
+    : null;
   return {
     queryInput: typeof raw.queryInput === "string" ? raw.queryInput : "",
     query: typeof raw.query === "string" ? raw.query : "",
@@ -137,6 +156,8 @@ function normalizeState(value: unknown): SearchState | null {
     emptyStreak: Math.max(0, Number(raw.emptyStreak) || 0),
     exhausted: Boolean(raw.exhausted),
     scrollY: Math.max(0, Number(raw.scrollY) || 0),
+    parsedQuery,
+    autoFallback: Boolean(raw.autoFallback && parsedQuery && raw.query === parsedQuery.coreTitle),
   };
 }
 
@@ -175,9 +196,10 @@ export default function HomeSearchPanel(props: {
 
   const [initial] = useState<SearchState>(() => {
     const cached = loadState();
-    const urlQuery = (searchParams.get("q") ?? "").trim();
+    const urlQuery = parseShareQuery(searchParams.get("q") ?? "");
     const sort = coerceSort(searchParams.get("sort") ?? loadSort());
-    return active && Boolean(urlQuery) && cached?.query === urlQuery && cached.sort === sort
+    return active && urlQuery.raw && cached?.query === urlQuery.raw && cached.sort === sort &&
+      (!urlQuery.jmId || cached.parsedQuery)
       ? cached
       : emptyState(sort);
   });
@@ -194,6 +216,8 @@ export default function HomeSearchPanel(props: {
   const [loadedPages, setLoadedPages] = useState(initial.loadedPages);
   const [emptyStreak, setEmptyStreak] = useState(initial.emptyStreak);
   const [exhausted, setExhausted] = useState(initial.exhausted);
+  const [parsedQuery, setParsedQuery] = useState(initial.parsedQuery);
+  const [autoFallback, setAutoFallback] = useState(initial.autoFallback);
   const [batchSize, setBatchSize] = useState(loadBatchSize);
   const [loading, setLoading] = useState(false);
   const [errorText, setErrorText] = useState("");
@@ -227,6 +251,8 @@ export default function HomeSearchPanel(props: {
   const hasMoreInBuffer = visibleCount < items.length;
   const canLoadMore = Boolean(committedQuery) && (hasMoreInBuffer || !exhausted);
   const showSentinel = active && list.length > 0 && canLoadMore && !errorText;
+  const fallbackTitle = parsedQuery?.allowAutoFallback && committedQuery === parsedQuery.raw &&
+    committedQuery !== parsedQuery.coreTitle ? parsedQuery.coreTitle : "";
 
   const loadMore = useCallback(async () => {
     if (!committedQuery) return;
@@ -274,10 +300,11 @@ export default function HomeSearchPanel(props: {
           if (aid) seen.add(aid);
           merged.push(item);
         }
-        page += 1;
         apiTotal = result.total ?? apiTotal;
         streak = merged.length === before ? streak + 1 : 0;
-        done = (apiTotal != null && merged.length >= apiTotal) || streak >= MAX_EMPTY_STREAK;
+        done = (page === 1 && Boolean(fallbackTitle) && merged.length === 0) ||
+          (apiTotal != null && merged.length >= apiTotal) || streak >= MAX_EMPTY_STREAK;
+        page += 1;
       }
     } catch (err) {
       if (!isCurrentRequest()) return;
@@ -307,6 +334,7 @@ export default function HomeSearchPanel(props: {
     committedQuery,
     emptyStreak,
     exhausted,
+    fallbackTitle,
     items,
     loadedPages,
     nextServerPage,
@@ -320,13 +348,15 @@ export default function HomeSearchPanel(props: {
   loadMoreRef.current = loadMore;
 
   const resetResults = useCallback(
-    (q: string, sort: SortKey) => {
+    (q: string, sort: SortKey, breakdown: SearchBreakdown | null = null, usedFallback = false) => {
       requestEpochRef.current += 1;
       committedQueryRef.current = q;
       searchSortRef.current = sort;
       setCommittedQuery(q);
       setQueryInput(q);
       setSearchSort(sort);
+      setParsedQuery(breakdown);
+      setAutoFallback(usedFallback);
       // A new search always starts over from the first page.
       setItems([]);
       setVisibleCount(0);
@@ -358,6 +388,8 @@ export default function HomeSearchPanel(props: {
     emptyStreak,
     exhausted,
     scrollY: scrollYRef.current,
+    parsedQuery,
+    autoFallback,
   };
 
   const openResult = useCallback((item: unknown) => {
@@ -380,21 +412,27 @@ export default function HomeSearchPanel(props: {
     updateHistory([q, ...historyRef.current.filter((item) => item.toLowerCase() !== key)].slice(0, MAX_SEARCH_HISTORY));
   }, [updateHistory]);
 
-  const runSearch = useCallback((options?: { query?: string; sort?: SortKey }) => {
-    const q = (options?.query ?? queryInput).trim();
+  const runSearch = useCallback((options?: {
+    query?: string;
+    sort?: SortKey;
+    breakdown?: SearchBreakdown | null;
+    autoFallback?: boolean;
+  }) => {
+    const parsed = parseShareQuery(options?.query ?? queryInput);
+    const q = parsed.raw;
     if (!q) return;
-    queryInputRef.current?.blur();
-    const direct = adapter.numericShortcut ? q.match(/^(?:jm)?(\d+)$/i) : null;
+    if (!options?.autoFallback) queryInputRef.current?.blur();
+    const direct = adapter.numericShortcut && !options?.breakdown ? parsed.jmId : null;
     if (direct) {
-      recordQuery(`JM${direct[1]}`);
+      recordQuery(`JM${direct}`);
       scrollYRef.current = window.scrollY;
       if (stateRef.current.query) saveState({ ...stateRef.current, scrollY: scrollYRef.current });
-      props.onOpenComic(direct[1]);
+      props.onOpenComic(direct);
       return;
     }
     const sort = options?.sort ?? searchSort;
-    resetResults(q, sort);
-    recordQuery(q);
+    resetResults(q, sort, options?.breakdown ?? searchBreakdown(parsed), options?.autoFallback);
+    if (!options?.autoFallback) recordQuery(q);
     setSearchParams({ search: "1", q, sort }, { replace: true });
   }, [adapter, props.onOpenComic, queryInput, recordQuery, resetResults, searchSort, setSearchParams]);
 
@@ -405,19 +443,19 @@ export default function HomeSearchPanel(props: {
     handledLocationRef.current = location.key;
     const prefill = (readStorage(PREFILL_KEY) ?? "").trim();
     if (prefill) removeStorage(PREFILL_KEY);
-    const q = prefill || (searchParams.get("q") ?? "").trim();
+    const parsed = parseShareQuery(prefill || searchParams.get("q") || "");
+    const q = parsed.raw;
     const sort = coerceSort(searchParams.get("sort") ?? searchSortRef.current);
-    const direct = adapter.numericShortcut ? q.match(/^(?:jm)?(\d+)$/i) : null;
-    if (direct) {
-      recordQuery(`JM${direct[1]}`);
-      props.onOpenComic(direct[1], { fromPath: "/home/home?search=1", replace: true });
-      return;
-    }
     if (prefill || q !== committedQueryRef.current) {
-      resetResults(q, sort);
+      if (adapter.numericShortcut && parsed.jmId) {
+        recordQuery(`JM${parsed.jmId}`);
+        props.onOpenComic(parsed.jmId, { fromPath: "/home/home?search=1", replace: true });
+        return;
+      }
+      resetResults(q, sort, searchBreakdown(parsed));
       if (q) recordQuery(q);
     } else if (sort !== searchSortRef.current) {
-      if (q) resetResults(q, sort);
+      if (q) resetResults(q, sort, stateRef.current.parsedQuery, stateRef.current.autoFallback);
       else {
         searchSortRef.current = sort;
         setSearchSort(sort);
@@ -435,6 +473,12 @@ export default function HomeSearchPanel(props: {
     firstRequestRef.current = epoch;
     void loadMore();
   }, [active, committedQuery, exhausted, loadMore, loadedPages, loading, searchSort]);
+
+  useEffect(() => {
+    if (!active || !parsedQuery || !fallbackTitle || loading || !exhausted || items.length ||
+        committedQuery !== committedQueryRef.current || searchSort !== searchSortRef.current) return;
+    runSearch({ query: fallbackTitle, breakdown: parsedQuery, autoFallback: true });
+  }, [active, committedQuery, exhausted, fallbackTitle, items.length, loading, parsedQuery, runSearch, searchSort]);
 
   /**
    * One batch per approach to the bottom. IntersectionObserver and scroll events
@@ -527,7 +571,7 @@ export default function HomeSearchPanel(props: {
   useEffect(() => {
     if (!active) return;
     persistSearch();
-  }, [active, committedQuery, exhausted, items, loadedPages, nextServerPage, persistSearch, searchSort, total, visibleCount]);
+  }, [active, autoFallback, committedQuery, exhausted, items, loadedPages, nextServerPage, parsedQuery, persistSearch, searchSort, total, visibleCount]);
 
   useEffect(() => {
     if (!active) return;
@@ -574,13 +618,19 @@ export default function HomeSearchPanel(props: {
 
   const changeSort = (sort: SortKey) => {
     if (sort === searchSort) return;
-    if (committedQuery) runSearch({ sort, query: committedQuery });
+    if (committedQuery) runSearch({ sort, query: committedQuery, breakdown: parsedQuery, autoFallback });
     else {
       searchSortRef.current = sort;
       setSearchSort(sort);
       setSearchParams({ search: "1", sort }, { replace: true });
     }
   };
+
+  const quickSearches = parsedQuery ? [
+    { label: "搜标题", query: parsedQuery.coreTitle },
+    ...parsedQuery.authors.map((query) => ({ label: "搜作者", query })),
+    { label: "原词", query: parsedQuery.raw },
+  ].filter(({ query }) => query !== committedQuery) : [];
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -763,6 +813,31 @@ export default function HomeSearchPanel(props: {
               </section>
               <HomeCategoryTags session={props.session} onAuthExpired={props.onAuthExpired} onSelect={(query) => runSearch({ query })} />
             </>
+          ) : null}
+
+          {parsedQuery && quickSearches.length ? (
+            <div className="space-y-1.5 text-xs text-zinc-600">
+              {autoFallback ? (
+                <p role="status">原词无结果，已自动按核心标题「{parsedQuery.coreTitle}」搜索</p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="快捷改搜">
+                <span>快捷改搜</span>
+                {quickSearches.map(({ label, query }) => (
+                  <button
+                    key={`${label}:${query}`}
+                    type="button"
+                    title={`${label}：${query}`}
+                    className="h-7 max-w-full truncate rounded-pill border border-zinc-200 bg-surface px-2.5 hover:bg-zinc-50 hover:text-zinc-900"
+                    onClick={() => runSearch({
+                      query,
+                      breakdown: label === "原词" ? { ...parsedQuery, allowAutoFallback: false } : parsedQuery,
+                    })}
+                  >
+                    {label}：{query}
+                  </button>
+                ))}
+              </div>
+            </div>
           ) : null}
 
           {committedQuery ? (

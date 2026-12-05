@@ -11,6 +11,12 @@ const RECOMMEND_TTL = 6 * 60 * 60 * 1000;
 const MAX_RECOMMENDATIONS = 10;
 const MAX_TAG_SAMPLES = 6;
 const TAG_BATCH_DELAY_MS = 150;
+const RECALL_SORTS = [
+  { sort: "mv", weight: 4 },
+  { sort: "tf", weight: 4 },
+  { sort: "mr", weight: 3 },
+  { sort: "mp", weight: 1 },
+];
 
 const STOP_TAGS = new Set([
   "中文", "汉化", "漢化", "全彩", "无修正", "無修正", "单行本", "單行本", "同人",
@@ -34,7 +40,6 @@ export type RecommendationResult = { items: RecommendedAlbum[]; status: Recommen
 type RecommendationCache = {
   items: RecommendedAlbum[];
   savedAt: number;
-  batch: number;
 };
 
 function readTagsCache(): Record<string, TagEntry> {
@@ -111,8 +116,8 @@ function fillMissingTags(
   return task;
 }
 
-function preferredTags(tagsByAid: Map<string, string[]>): string[] {
-  const counts = new Map<string, { tag: string; count: number }>();
+function preferredTags(tagsByAid: Map<string, string[]>): { tag: string; weight: number }[] {
+  const counts = new Map<string, { tag: string; weight: number }>();
   for (const tags of tagsByAid.values()) {
     const seen = new Set<string>();
     for (const tag of tags) {
@@ -121,47 +126,62 @@ function preferredTags(tagsByAid: Map<string, string[]>): string[] {
       if (!key || seen.has(key)) continue;
       seen.add(key);
       const entry = counts.get(key);
-      counts.set(key, { tag: entry?.tag ?? label, count: (entry?.count ?? 0) + 1 });
+      counts.set(key, { tag: entry?.tag ?? label, weight: (entry?.weight ?? 0) + 1 });
     }
   }
   const ranked = [...counts.values()]
-    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
-    .map(({ tag }) => tag);
-  const specific = ranked.filter((tag) => !STOP_TAGS.has(tag.toLowerCase()));
-  return (specific.length ? specific : ranked).slice(0, 6);
+    .sort((a, b) => b.weight - a.weight || a.tag.localeCompare(b.tag));
+  const specific = ranked.filter(({ tag }) => !STOP_TAGS.has(tag.toLowerCase()));
+  return (specific.length ? specific : ranked).slice(0, 10);
+}
+
+function weightedIndex(entries: readonly { weight: number }[]): number {
+  let draw = Math.random() * entries.reduce((total, entry) => total + entry.weight, 0);
+  for (const [index, entry] of entries.entries()) {
+    draw -= entry.weight;
+    if (draw < 0) return index;
+  }
+  return entries.length - 1;
 }
 
 function readAids(): Set<string> {
   return new Set(getAllReadProgress().map(({ aid }) => aid));
 }
 
-function collectRecommendations(candidates: unknown[][], excluded: Set<string>): RecommendedAlbum[] {
-  const offsets = candidates.map(() => 0);
-  const items: RecommendedAlbum[] = [];
-  while (items.length < MAX_RECOMMENDATIONS) {
-    const previousCount = items.length;
-    for (const [index, list] of candidates.entries()) {
-      while (offsets[index] < list.length) {
-        const item = list[offsets[index]++];
-        const aid = search.itemId(item);
-        if (!aid || excluded.has(aid)) continue;
-        excluded.add(aid);
-        items.push({
-          aid,
-          title: search.itemTitle(item) || `JM${aid}`,
-          author: search.itemAuthor(item),
-          cover: search.itemCover(item),
-        });
-        break;
-      }
-      if (items.length === MAX_RECOMMENDATIONS) break;
-    }
-    if (previousCount === items.length) break;
+function collectRecommendations(
+  candidates: unknown[],
+  favoriteAids: ReadonlySet<string>,
+  previousAids: ReadonlySet<string>,
+): RecommendedAlbum[] {
+  for (let index = candidates.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(Math.random() * (index + 1));
+    [candidates[index], candidates[swap]] = [candidates[swap], candidates[index]];
   }
-  return items;
+
+  const read = readAids();
+  const seen = new Set(favoriteAids);
+  const fresh: unknown[] = [];
+  const previous: unknown[] = [];
+  const alreadyRead: unknown[] = [];
+  for (const item of candidates) {
+    const aid = search.itemId(item);
+    if (!aid || seen.has(aid)) continue;
+    seen.add(aid);
+    const group = read.has(aid) ? alreadyRead : previousAids.has(aid) ? previous : fresh;
+    group.push(item);
+  }
+  return [...fresh, ...previous, ...alreadyRead].slice(0, MAX_RECOMMENDATIONS).map((item) => {
+    const aid = search.itemId(item);
+    return {
+      aid,
+      title: search.itemTitle(item) || `JM${aid}`,
+      author: search.itemAuthor(item),
+      cover: search.itemCover(item),
+    };
+  });
 }
 
-async function recall(session: Session, batch: number): Promise<RecommendationResult> {
+async function recall(session: Session, previousAids: ReadonlySet<string>): Promise<RecommendationResult> {
   const { cookies } = session;
   const { invoke } = await import("@tauri-apps/api/core");
   const favorites = await invoke<{ list?: { id?: string | number; aid?: string | number }[] }>(
@@ -187,15 +207,14 @@ async function recall(session: Session, batch: number): Promise<RecommendationRe
 
   const tags = preferredTags(tagsByAid);
   if (!tags.length) return { items: [], status: "empty" };
-  const groupCount = Math.ceil(tags.length / 3);
-  const start = (batch % groupCount) * 3;
-  const selected = Array.from({ length: Math.min(3, tags.length) },
-    (_, index) => tags[(start + index) % tags.length]);
-  const page = 1 + Math.floor(batch / groupCount);
+  const selected = Array.from({ length: Math.min(3, tags.length) }, () =>
+    tags.splice(weightedIndex(tags), 1)[0].tag);
   const results = await Promise.allSettled(selected.map(async (query) => {
-    const result = await search.fetchPage({ query, sort: search.defaultSort, page, cookies });
+    const { sort } = RECALL_SORTS[weightedIndex(RECALL_SORTS)];
+    const page = 1 + Math.floor(Math.random() * 5);
+    const result = await search.fetchPage({ query, sort, page, cookies });
     if (result.list.length || page === 1) return result.list;
-    return (await search.fetchPage({ query, sort: search.defaultSort, page: 1, cookies })).list;
+    return (await search.fetchPage({ query, sort, page: 1, cookies })).list;
   }));
 
   const candidates: unknown[][] = [];
@@ -206,17 +225,17 @@ async function recall(session: Session, batch: number): Promise<RecommendationRe
       firstFailure ??= result;
       continue;
     }
-    candidates.push(result.value.filter((item) => {
+    candidates.push(result.value);
+    for (const item of result.value) {
       const favorite = (item as { is_favorite?: unknown } | null)?.is_favorite;
-      return favorite !== true && favorite !== 1 && favorite !== "1";
-    }));
+      if (favorite === true || favorite === 1 || favorite === "1") favoriteAids.add(search.itemId(item));
+    }
   }
   if (!candidates.length && firstFailure) {
     throw wrapNonAuthError(firstFailure.reason, "推荐搜索暂时受限，请稍后重试");
   }
 
-  let items = collectRecommendations(candidates, new Set([...favoriteAids, ...readAids()]));
-  if (!items.length) items = collectRecommendations(candidates, favoriteAids);
+  const items = collectRecommendations(candidates.flat(), favoriteAids, previousAids);
   return { items, status: items.length > 0 ? "ok" : "empty" };
 }
 
@@ -238,10 +257,12 @@ export async function getFavoriteRecommendations(session: Session, force = false
     if (items.length) return { items, status: "ok" };
   }
 
-  const batch = force ? (cached?.batch ?? 0) + 1 : 0;
-  const promise = recall(session, batch).then((result) => {
+  const previousAids = new Set(force && Array.isArray(cached?.items)
+    ? cached.items.map((item) => item?.aid)
+    : []);
+  const promise = recall(session, previousAids).then((result) => {
     if (result.items.length) {
-      writeJsonStorage(key, { items: result.items, batch, savedAt: Date.now() } satisfies RecommendationCache);
+      writeJsonStorage(key, { items: result.items, savedAt: Date.now() } satisfies RecommendationCache);
     }
     return result;
   }).finally(() => {

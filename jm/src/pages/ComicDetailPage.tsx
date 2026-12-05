@@ -334,7 +334,7 @@ export default function ComicDetailPage(props: {
     album && rootAid && !usingOfflineAlbum && adapter.loadComments
       ? ["comments", rootAid, commentPage, props.session.cookies]
       : null,
-    async ([, , aid, page]) => {
+    async ([, aid, page]) => {
       const result = await adapter.loadComments!({
         aid: String(aid),
         page: Number(page) || 1,
@@ -345,13 +345,17 @@ export default function ComicDetailPage(props: {
           username: comment.userName,
           photo: comment.avatar,
           content: comment.content,
-          expinfo: { level_name: comment.levelText },
+          addtime: comment.addtime,
+          likes: comment.likes,
+          expinfo: { level_name: comment.levelText, level: comment.level },
           replys: comment.replies.map((reply) => ({
             CID: reply.id,
             username: reply.userName,
             photo: reply.avatar,
             content: reply.content,
-            expinfo: { level_name: reply.levelText },
+            addtime: reply.addtime,
+            likes: reply.likes,
+            expinfo: { level_name: reply.levelText, level: reply.level },
             replys: [],
           })),
         })),

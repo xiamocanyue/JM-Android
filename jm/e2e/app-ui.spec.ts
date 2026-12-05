@@ -81,16 +81,23 @@ test("search input stays editable during IME composition and returns results", a
   await expect(page.getByText("长十郎大战黑土")).toBeVisible();
 });
 
-test("desktop reader shortcuts show menu and navigate back", async ({ page }) => {
+test("desktop reader keeps the navigation visible and Escape closes display controls", async ({ page }) => {
   await installTauriMock(page);
 
   await page.goto("/#/reading/123/456?ct=Desktop%20Reader");
 
-  const menu = page.locator(".fixed.left-0.right-0.bottom-0.z-50");
-  await expect(menu).toHaveClass(/opacity-0/);
+  const dock = page.getByRole("navigation", { name: "阅读导航" });
+  await expect(dock.getByText("1/1")).toBeVisible();
+  await expect(dock).toHaveCSS("height", "44px");
 
+  const display = dock.getByRole("button", { name: "桌面阅读缩放与滚轮" });
+  await display.click();
+  await expect(page.getByRole("slider", { name: "当前漫画大小" })).toBeVisible();
+  await page.getByRole("slider", { name: "滚动倍率" }).focus();
   await page.keyboard.press("Escape");
-  await expect(menu).toHaveClass(/opacity-100/);
+  await expect(display).toHaveAttribute("aria-expanded", "false");
+  await expect(display).toBeFocused();
+  await expect(dock).toBeVisible();
 
   await page.keyboard.press("Backspace");
   await expect(page).toHaveURL(/\/#\/detail\/123$/);

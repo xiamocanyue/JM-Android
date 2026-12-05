@@ -13,7 +13,6 @@ import type { ChapterNavItem } from "../reading/navigation";
 import { createReadingAdapter } from "../sources/readingAdapter";
 import type { ReadImage, ReadingAdapter } from "../sources/readingAdapter";
 import {
-  registerBackHandler,
   setImmersive,
   setKeepScreenOn,
   setVolumeKeyPaging,
@@ -32,7 +31,6 @@ import {
   getReadWheelMultiplier,
   MAX_READ_IMG_SCALE,
   MIN_READ_IMG_SCALE,
-  setContinuousReading,
   setReadWheelMultiplier,
   subscribeSettings,
 } from "../settings/userSettings";
@@ -668,7 +666,7 @@ function ProcessedImage(props: {
     // `pointer-events-none` on the image: Android pops its own "save image /
     // search image" sheet on a long press, and `draggable` only covers the
     // desktop drag (`-webkit-touch-callout` is ignored there). Taps still reach
-    // the container that owns the menu toggle.
+    // the reader's zoom handling.
     <div ref={ref} data-reading-image className={`${containerClass} isolate`} style={containerStyle}>
       <img
         src={props.processedUrl}
@@ -745,11 +743,6 @@ function useReadSettingsState(aid: string) {
     setReadWheelMultiplier(v);
   }, []);
 
-  const handleContinuousReadingChange = useCallback((enabled: boolean) => {
-    setContinuousReadingState(enabled);
-    setContinuousReading(enabled);
-  }, []);
-
   useEffect(() => {
     wheelMultiplierRef.current = getReadWheelMultiplier();
     maxConcurrencyRef.current = getReadMaxConcurrency();
@@ -777,7 +770,6 @@ function useReadSettingsState(aid: string) {
     handleLocalScaleFollow,
     handleWheelMultiplierChange,
     continuousReading,
-    handleContinuousReadingChange,
     nightFilter,
   };
 }
@@ -972,9 +964,16 @@ function useReadingWindow(params: {
     return (listRef.current?.getBoundingClientRect().top ?? 0) + window.scrollY + offset;
   }, [heightPrefix]);
   const getPageScrollTop = useCallback((page: number) => {
-    const maxTop = Math.max(0, (document.scrollingElement?.scrollHeight ?? 0) - window.innerHeight);
-    return Math.min(maxTop, Math.ceil(getPageTop(page)));
-  }, [getPageTop]);
+    const viewportHeight = window.innerHeight;
+    const maxTop = (document.scrollingElement?.scrollHeight ?? 0) - viewportHeight;
+    const pageTop = Math.ceil(getPageTop(page));
+    // Continuous reading uses the viewport center to pick the active chapter.
+    // Keep it inside this chapter when jumping to a short page near its end.
+    const lastActiveTop = params.standalone
+      ? maxTop
+      : Math.ceil(getPageTop(params.imagesLength + 1) - viewportHeight / 2) - 1;
+    return Math.max(0, Math.min(maxTop, pageTop, lastActiveTop));
+  }, [getPageTop, params.imagesLength, params.standalone]);
 
   const jumpToPage = useCallback((page: number) => {
     if (!params.imagesLength || !listRef.current) return;
@@ -1432,7 +1431,6 @@ export default function ReadingPage(props: {
     handleLocalScaleFollow,
     handleWheelMultiplierChange,
     continuousReading,
-    handleContinuousReadingChange,
     nightFilter,
   } = useReadSettingsState(props.aid);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -1444,7 +1442,6 @@ export default function ReadingPage(props: {
   const readKeysRef = useRef(new Map<string, string>());
   const pendingAnchorRef = useRef<{ chapterId: string; top: number } | null>(null);
   const pendingScrollChapterRef = useRef<string | null>(null);
-  const [headerVisible, setHeaderVisible] = useState(false);
   const [volumeKeys, setVolumeKeys] = useState(() => getReadVolumeKeys());
   const [immersive, setImmersiveState] = useState(() => getReadImmersive());
   const [albumMeta, setAlbumMeta] = useState<{ title: string; author: string } | null>(null);
@@ -1673,7 +1670,6 @@ export default function ReadingPage(props: {
   const handleOpenChapter = useCallback(
     (chapterId: string, chapterTitle: string, feedbackText?: string) => {
       resetZoomRef.current?.();
-      setHeaderVisible(false);
       const targetIndex = sortedChapters.findIndex(
         (chapter) => toNavigationId(chapter.id) === chapterId,
       );
@@ -1770,9 +1766,6 @@ export default function ReadingPage(props: {
     return () => element.removeEventListener("wheel", onWheel);
   }, [wheelMultiplierRef]);
 
-  const triggerMenu = useCallback(() => setHeaderVisible((visible) => !visible), []);
-  const showMenu = useCallback(() => setHeaderVisible(true), []);
-
   /**
    * Immersive reader: hide the system bars and keep the panel lit while a
    * chapter is open. Hiding them also collapses the insets the edge-to-edge
@@ -1789,19 +1782,6 @@ export default function ReadingPage(props: {
     setImmersive(true);
     return () => setImmersive(false);
   }, [immersive]);
-
-  /**
-   * Android back, asked before the WebView history is touched: an open menu
-   * answers the gesture itself, so back closes the menu instead of leaving the
-   * chapter (and, on Android 15+, instead of leaving the app).
-   */
-  useEffect(() => {
-    if (!headerVisible) return;
-    return registerBackHandler(() => {
-      setHeaderVisible(false);
-      return true;
-    });
-  }, [headerVisible]);
 
   /** Volume rocker as a page turn — opt-in, see 设置 · 阅读. */
   useEffect(
@@ -1826,21 +1806,9 @@ export default function ReadingPage(props: {
     return () => setVolumeKeyPaging(null);
   }, [volumeKeys]);
 
-  /**
-   * Layout effect on purpose: the listener has to be live before the reader is
-   * ever painted, otherwise a key pressed in the frame right after the chapter
-   * container appears — exactly what a hard-pressed shortcut (or a fast phone
-   * client, or a slow first paint) produces — falls on the floor and the menu
-   * never opens.
-   */
   useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || isEditingKeyTarget(event.target)) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        showMenu();
-        return;
-      }
       if (
         (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
         !event.repeat &&
@@ -1876,7 +1844,7 @@ export default function ReadingPage(props: {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleBack, handleOpenChapter, nextChapter, previousChapter, showMenu]);
+  }, [handleBack, handleOpenChapter, nextChapter, previousChapter]);
 
   const handleRefresh = useCallback(async () => {
     const reload = reloadRefs.current.get(activeActivity.chapterId);
@@ -1887,7 +1855,7 @@ export default function ReadingPage(props: {
     <ReadingPullContainer
       rootRef={rootRef}
       zoomResetRef={resetZoomRef}
-      className="safe-area-top safe-area-bottom select-none relative min-h-screen overflow-clip bg-zinc-100 p-4 text-zinc-900 sm:p-6"
+      className="safe-area-top relative min-h-screen select-none overflow-clip bg-zinc-100 px-4 pt-4 pb-[calc(var(--safe-area-bottom,0px)+5.5rem)] text-zinc-900 sm:px-6 sm:pt-6"
       loading={false}
       onRefresh={handleRefresh}
       canPullUp={Boolean(nextChapter)}
@@ -1897,20 +1865,9 @@ export default function ReadingPage(props: {
         }
       }}
       resetKey={props.chapterId + "-" + (continuousReading ? "continuous" : "single")}
-      onRootClick={(event) => {
-        if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea")) return;
-        const { clientX: x, clientY: y } = event;
-        const inCenter =
-          x > window.innerWidth * 0.15 &&
-          x < window.innerWidth * 0.85 &&
-          y > window.innerHeight * 0.2 &&
-          y < window.innerHeight * 0.85;
-        if (inCenter) triggerMenu();
-      }}
     >
       <div className="mx-auto flex w-full min-w-0 max-w-[900px] flex-col gap-4">
         <ReadingPageMenu
-          visible={headerVisible}
           chapterTitle={activeActivity.chapterTitle}
           chapters={sortedChapters}
           chapterId={activeActivity.chapterId}
@@ -1924,7 +1881,6 @@ export default function ReadingPage(props: {
           onGoHome={handleGoHome}
           onBack={handleBack}
           backLabel={props.backLabel}
-          onClose={() => setHeaderVisible(false)}
           localScale={localScale}
           effectiveScale={effectiveScale}
           minScalePercent={Math.round(MIN_READ_IMG_SCALE * 100)}
@@ -1935,8 +1891,6 @@ export default function ReadingPage(props: {
           onLocalScaleFollow={handleLocalScaleFollow}
           wheelMultiplier={wheelMultiplier}
           onWheelMultiplierChange={handleWheelMultiplierChange}
-          continuousReading={continuousReading}
-          onContinuousReadingChange={handleContinuousReadingChange}
         />
 
         {segmentIndices.map((chapterIndex) => {
@@ -1967,12 +1921,6 @@ export default function ReadingPage(props: {
             />
           );
         })}
-
-        {activeActivity.total > 0 ? (
-          <div className="glass-scrim fixed bottom-[calc(var(--safe-area-bottom,0px)+1.5rem)] right-[calc(var(--safe-area-right,0px)+1rem)] z-30 rounded-full px-3 py-1 text-xs tabular-nums text-white">
-            {activeActivity.page}/{activeActivity.total}
-          </div>
-        ) : null}
       </div>
     </ReadingPullContainer>
   );

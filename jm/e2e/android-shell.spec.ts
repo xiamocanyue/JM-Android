@@ -105,7 +105,7 @@ async function style(page: Page, selector: string, prop: string) {
 
 /** The reader's scroll container — present as soon as a chapter mounts. */
 const readerRoot = (page: Page) =>
-  page.locator("div.safe-area-top.safe-area-bottom.relative").first();
+  page.locator(".jm-reading-viewport");
 
 /** The search field, located the way the other specs locate it. */
 const searchInput = (page: Page) => page.getByPlaceholder("输入关键词 / JM12345");
@@ -171,37 +171,43 @@ test("软键盘弹出：给文档留出高度、抬升底部弹层、隐藏悬�
 
   await pushInsets(page, { top: 24, bottom: 48, keyboardHeight: 0, keyboardVisible: false });
   await expect(page.locator("html")).not.toHaveClass(/jm-keyboard-open/);
-  // The sheet animates `bottom` (transition-all), so let it settle.
   await expect.poll(() => style(page, ".jm-sheet-bottom", "bottom")).toBe("48px");
+  await expect(readerRoot(page)).toHaveCSS("padding-bottom", "136px"); // 48 + 5.5rem
 });
 
-test("阅读器进沉浸模式并常亮，离开时还原；返回键先关菜单", async ({ page }) => {
-  await installTauriMock(page);
+test("阅读器进沉浸模式并常亮，离开时还原；返回键先关目录", async ({ page }) => {
+  await installTauriMock(page, {
+    albumSeries: [
+      { id: "11", sort: 1, name: "One" },
+      { id: "22", sort: 2, name: "Two" },
+    ],
+  });
   await installAndroidShell(page);
 
-  await page.goto("/#/reading/123/456?ct=Immersive%20Check");
+  await page.goto("/#/detail/123");
+  await page.getByRole("button", { name: "第1话：One", exact: true }).click();
   await expect(readerRoot(page)).toBeVisible();
 
   // Both flags are set from React effects, so poll instead of sampling once.
   await expect.poll(async () => (await shellCalls(page)).immersive).toContain(true);
   await expect.poll(async () => (await shellCalls(page)).keepScreenOn).toContain(true);
 
-  // Nothing claims the gesture while the menu is closed: the native side then
+  // Nothing claims the gesture while the directory is closed: the native side then
   // walks the WebView history itself.
   expect(await page.evaluate(() => (window as any).__jmConsumeBack?.())).toBe(false);
 
-  const menu = page.locator(".fixed.left-0.right-0.bottom-0.z-50");
-  await expect(menu).toHaveClass(/opacity-0/);
-  await page.keyboard.press("Escape");
-  await expect(menu).toHaveClass(/opacity-100/);
+  const dock = page.getByRole("navigation", { name: "阅读导航" });
+  await expect(dock).toBeVisible();
+  await expect(dock.getByRole("button", { name: "桌面阅读缩放与滚轮" })).toHaveCount(0);
+  const directory = dock.getByRole("button", { name: "目录" });
+  await directory.tap();
+  await expect(directory).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("button", { name: "第1话：One" })).toHaveAttribute("aria-current", "true");
 
-  // With the menu open the page answers back itself, and the menu closes
-  // instead of the chapter (or the app) being left. The handler is registered
-  // from a React effect, so give it the frame it needs.
-  await expect
-    .poll(() => page.evaluate(() => (window as any).__jmConsumeBack?.()))
-    .toBe(true);
-  await expect(menu).toHaveClass(/opacity-0/);
+  expect(await page.evaluate(() => (window as any).__jmConsumeBack?.())).toBe(true);
+  await expect(directory).toHaveAttribute("aria-expanded", "false");
+  await expect(dock).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__jmConsumeBack?.())).toBe(false);
 
   // Leaving the reader restores the system bars and lets the screen sleep.
   await page.keyboard.press("Backspace");
@@ -213,6 +219,25 @@ test("阅读器进沉浸模式并常亮，离开时还原；返回键先关菜�
   await expect
     .poll(async () => (await shellCalls(page)).keepScreenOn.at(-1))
     .toBe(false);
+});
+
+test("连续阅读跳到短末页时，底栏仍显示目标话的页码", async ({ page }) => {
+  await installTauriMock(page, {
+    continuousReading: true,
+    albumSeries: [
+      { id: "11", sort: 1, name: "One", images: ["00001.jpg", "00002.jpg", "00003.jpg", "00004.jpg"] },
+      { id: "22", sort: 2, name: "Two", images: ["00001.jpg"] },
+    ],
+  });
+  await installAndroidShell(page);
+
+  await page.goto("/#/detail/123");
+  await page.getByRole("button", { name: "第1话：One" }).tap();
+  const dock = page.getByRole("navigation", { name: "阅读导航" });
+  await expect(dock.getByText("1/4")).toBeVisible();
+  await dock.getByRole("slider", { name: "跳转页码" }).press("End");
+  await expect(dock.getByText("4/4")).toBeVisible();
+  await expect(page.locator('[data-reading-chapter="11"]')).toHaveAttribute("data-reading-active", "true");
 });
 
 test("阅读路由不挂状态栏遮罩，图片不吃长按菜单", async ({ page }) => {
@@ -243,11 +268,17 @@ test("设置页的 Android 阅读开关只在该平台出现，并可持久化",
   await installAndroidShell(page);
 
   await page.goto("/#/home/settings");
-  const immersion = page.getByRole("checkbox", { name: /沉浸式阅读/ });
+  const continuousReading = page.getByRole("switch", { name: "连续阅读" });
+  await expect(continuousReading).toBeVisible();
+  await page.getByText("连续阅读", { exact: true }).tap();
+  await expect(continuousReading).toBeChecked();
+  expect(await page.evaluate(() => localStorage.getItem("jm_continuous_reading"))).toBe("1");
+
+  const immersion = page.getByRole("switch", { name: "沉浸式阅读" });
   await expect(immersion).toBeVisible();
   await expect(immersion).toBeChecked(); // on by default
 
-  const volumeKeys = page.getByRole("checkbox", { name: /音量键翻页/ });
+  const volumeKeys = page.getByRole("switch", { name: "音量键翻页" });
   await expect(volumeKeys).not.toBeChecked(); // opt-in
   // Click the label text: it is what the user taps, and it stays put while the
   // card re-renders.
@@ -305,7 +336,8 @@ test("没有原生桥时这些改动完全惰性（桌面 / 浏览器）", async
 
   // Android-only switches are not offered, and the compact field size stays.
   await page.goto("/#/home/settings");
-  await expect(page.getByRole("checkbox", { name: /音量键翻页/ })).toHaveCount(0);
+  await expect(page.getByRole("switch", { name: "连续阅读" })).toBeVisible();
+  await expect(page.getByRole("switch", { name: "音量键翻页" })).toHaveCount(0);
 
   await page.goto("/#/home/search");
   const input = searchInput(page);

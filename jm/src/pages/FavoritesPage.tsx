@@ -187,7 +187,7 @@ function FavoriteItem(props: {
 
 export default function FavoritesPage(props: FavoritesProps) {
   const [params, setParams] = useSearchParams();
-  const sessionUid = `${String(props.session.user.uid)}:${props.session.savedAt}`;
+  const sessionUid = String(props.session.user.uid);
   const folderCache = useRef<{ sessionUid: string; folders: Folder[] } | null>(null);
   const folder = params.get("folder")?.trim() || "0";
   const sort = params.get("sort") === "mp" ? "mp" : "mr";
@@ -227,6 +227,8 @@ function FavoriteFolder(props: FavoritesProps & {
   updateScope: (folder: string, sort: FavoriteSort) => void;
 }) {
   const { session, sessionUid, favoriteFolderId, favoriteSort, feedKey } = props;
+  const cookiesRef = useRef(session.cookies);
+  cookiesRef.current = session.cookies;
   const [viewMode, setViewMode] = usePersistedViewMode("jm_view_favorites");
   const readProgress = useMemo(() => new Map(
     getAllReadProgress().filter((item) => item.source === "jm").map((item) => [item.aid, item]),
@@ -238,9 +240,9 @@ function FavoriteFolder(props: FavoritesProps & {
   const fetchPage = useCallback(async (page: number) => {
     const { invoke } = await import("@tauri-apps/api/core");
     return parseAlbumPage(await invoke("api_favorites", {
-      page: String(page), sort: favoriteSort, folderId: favoriteFolderId, cookies: session.cookies,
+      page: String(page), sort: favoriteSort, folderId: favoriteFolderId, cookies: cookiesRef.current,
     }), "收藏");
-  }, [favoriteFolderId, favoriteSort, session.cookies]);
+  }, [favoriteFolderId, favoriteSort]);
   const { feed, busy, failure, refresh, loadMore, retry, remove, reloadFolders } =
     useAlbumFeed(fetchPage, props.onAuthExpired, position?.feed);
   const favorites = feed.buffer.slice(0, feed.limit);
@@ -326,7 +328,7 @@ function FavoriteFolder(props: FavoritesProps & {
       const { invoke } = await import("@tauri-apps/api/core");
       const raw = await invoke<any>("api_album", {
         id: aid,
-        cookies: props.session.cookies,
+        cookies: cookiesRef.current,
       });
       const series = Array.isArray(raw?.series) ? raw.series : [];
       const chapters =
@@ -375,7 +377,7 @@ function FavoriteFolder(props: FavoritesProps & {
     setCreateError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("api_favorite_folder_add", { name, cookies: session.cookies });
+      await invoke("api_favorite_folder_add", { name, cookies: cookiesRef.current });
       favoriteFeedRevision.current += 1;
       closeCreate();
       showToast({ ok: true, text: "已新建收藏夹" });
@@ -399,7 +401,7 @@ function FavoriteFolder(props: FavoritesProps & {
       const { invoke } = await import("@tauri-apps/api/core");
       if ("folder" in pendingDelete) {
         const { id } = pendingDelete.folder;
-        await invoke("api_favorite_folder_del", { folderId: id, cookies: session.cookies });
+        await invoke("api_favorite_folder_del", { folderId: id, cookies: cookiesRef.current });
         favoriteFeedRevision.current += 1;
         setPendingDelete(null);
         props.folderCache.current = { sessionUid, folders: favoriteFolders.filter((folder) => folder.id !== id) };
@@ -407,7 +409,7 @@ function FavoriteFolder(props: FavoritesProps & {
         else await reloadFolders();
       } else {
         const { aid } = pendingDelete.item;
-        await invoke("api_favorite_toggle", { aid, cookies: session.cookies });
+        await invoke("api_favorite_toggle", { aid, cookies: cookiesRef.current });
         favoriteFeedRevision.current += 1;
         remove(new Set([aid]));
         setPendingDelete(null);
@@ -529,14 +531,14 @@ function FavoriteFolder(props: FavoritesProps & {
     const { invoke } = await import("@tauri-apps/api/core");
     await runBatch(
       `移动到「${folderName}」`,
-      (aid) => invoke("api_favorite_folder_move", { aid, folderId, cookies: session.cookies }),
+      (aid) => invoke("api_favorite_folder_move", { aid, folderId, cookies: cookiesRef.current }),
       favoriteFolderId !== "0",
     );
   };
 
   const batchUnfavorite = async () => {
     const { invoke } = await import("@tauri-apps/api/core");
-    await runBatch("取消收藏", (aid) => invoke("api_favorite_toggle", { aid, cookies: session.cookies }), true);
+    await runBatch("取消收藏", (aid) => invoke("api_favorite_toggle", { aid, cookies: cookiesRef.current }), true);
   };
 
   const refreshList = () => {
@@ -572,14 +574,14 @@ function FavoriteFolder(props: FavoritesProps & {
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <div className="flex gap-1.5" role="group" aria-label="收藏排序">
             {favoriteSortOptions.map(({ value, label }) => (
               <button
                 key={value}
                 type="button"
                 aria-pressed={favoriteSort === value}
-                className={`h-[30px] rounded-pill border px-3 text-xs font-medium transition-colors disabled:opacity-60 ${favoriteSort === value
+                className={`h-8 whitespace-nowrap rounded-pill border px-2.5 text-xs font-medium transition-colors disabled:opacity-60 ${favoriteSort === value
                   ? "border-zinc-900 bg-zinc-900 text-white"
                   : "border-zinc-300 text-zinc-600 hover:text-zinc-900"}`}
                 onClick={() => changeScope(favoriteFolderId, value)}
@@ -591,7 +593,7 @@ function FavoriteFolder(props: FavoritesProps & {
           </div>
           <button
             type="button"
-            className={`${smallButton} inline-flex items-center gap-1`}
+            className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-pill border border-zinc-300 px-2.5 text-xs hover:bg-zinc-50 disabled:opacity-60"
             data-batch-toggle
             disabled={batchLocked || dialogBusy}
             onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
@@ -599,17 +601,19 @@ function FavoriteFolder(props: FavoritesProps & {
             {batchMode ? <X className="h-3.5 w-3.5" /> : <CheckSquare className="h-3.5 w-3.5" />}
             {batchMode ? "退出批量" : "批量整理"}
           </button>
-          <button
-            type="button"
-            aria-label="刷新收藏"
-            title="刷新收藏"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-pill border border-zinc-200 bg-surface text-zinc-500 hover:text-zinc-900 disabled:opacity-60"
-            onClick={() => void refreshList()}
-            disabled={busy || batchMode || dialogBusy}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
-          </button>
-          <ListViewToggle value={viewMode} onChange={setViewMode} />
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              aria-label="刷新收藏"
+              title="刷新收藏"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-pill border border-zinc-200 bg-surface text-zinc-500 hover:text-zinc-900 disabled:opacity-60"
+              onClick={() => void refreshList()}
+              disabled={busy || batchMode || dialogBusy}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} aria-hidden="true" />
+            </button>
+            <ListViewToggle value={viewMode} onChange={setViewMode} />
+          </div>
         </div>
 
         {batchMode ? (
