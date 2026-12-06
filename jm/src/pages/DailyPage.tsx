@@ -14,8 +14,8 @@ import useSWR from "swr";
 import { CalendarCheck, Coins, Loader2, RefreshCw, Sparkles } from "lucide-react";
 
 import type { Session } from "../auth/session";
-import { isAccountSession } from "../auth/session";
-import { isAuthExpiredError } from "../auth/errors";
+import { isAccountSession, loadSession } from "../auth/session";
+import { actionErrorText, isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import Button from "../components/Button";
 import Loading from "../components/Loading";
 import { useToast } from "../components/Toast";
@@ -86,7 +86,7 @@ function readAutoSign(): boolean {
 
 export default function DailyPage(props: {
   session: Session;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
   /** 确保拿到真实账号会话；无法自动登录时 resolve(false)。 */
   ensureLogin?: () => Promise<boolean>;
 }) {
@@ -128,16 +128,17 @@ export default function DailyPage(props: {
     isValidating,
     mutate,
   } = useSWR(
-    canSignIn ? ["daily", userId, props.session.cookies] : null,
-    async ([, uid, cookies]) => {
+    canSignIn ? ["daily", userId] : null,
+    async ([, uid]) => {
       const { invoke } = await import("@tauri-apps/api/core");
-      return invoke<any>("api_daily", { userId: uid, cookies });
+      return retryAfterAuthRefresh(() => invoke<any>("api_daily", {
+        userId: uid,
+        cookies: loadSession()?.cookies ?? props.session.cookies,
+      }), props.onAuthExpired);
     },
     {
       revalidateOnFocus: false,
-      onError: (err) => {
-        if (isAuthExpiredError(err)) props.onAuthExpired();
-      },
+      shouldRetryOnError: (error) => !isAuthExpiredError(error),
     },
   );
 
@@ -151,12 +152,7 @@ export default function DailyPage(props: {
   // 会话还不能签到时页面处于「等登录」状态，用同一套 loading 外观展示
   const awaitingLogin = !canSignIn;
 
-  const errorText =
-    dailyError && !isAuthExpiredError(dailyError)
-      ? dailyError instanceof Error
-        ? dailyError.message
-        : String(dailyError)
-      : "";
+  const errorText = dailyError ? requestErrorText(dailyError) : "";
 
   useEffect(() => {
     try {
@@ -194,7 +190,7 @@ export default function DailyPage(props: {
       const result = await invoke<any>("api_daily_check", {
         userId,
         dailyId,
-        cookies: props.session.cookies,
+        cookies: loadSession()?.cookies ?? props.session.cookies,
       });
       const data = result?.data ?? result ?? {};
       const message = toText(data?.msg) || toText(data?.message) || toText(result?.msg);
@@ -223,11 +219,7 @@ export default function DailyPage(props: {
       }
       await mutate();
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = await actionErrorText(e, props.onAuthExpired);
       setActionMessage(msg);
       showToast({ ok: false, text: `签到失败：${msg}` });
     } finally {

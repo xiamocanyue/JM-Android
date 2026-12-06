@@ -10,18 +10,21 @@ import {
 } from "react-router-dom";
 
 import type { LoginResult, Session } from "./auth/session";
-import { clearSession, isAccountSession, isUsableSession, loadSession, saveSession } from "./auth/session";
+import { clearSession, isAccountSession, loadSession, saveSession } from "./auth/session";
+import { clearFavoriteIds } from "./cache/favoriteIds";
 import Loading from "./components/Loading";
 import SideNav from "./components/SideNav";
 import StartupSplash from "./components/StartupSplash";
 import { ToastProvider, useToast } from "./components/Toast";
 import type { OpenHomeComic } from "./components/HomeSearchPanel";
+import { favoriteFeedRevision } from "./hooks/useAlbumFeed";
 import HomePage from "./pages/HomePage";
 import {
   createReadingWorkFromChapters,
   normalizeReadingWork,
 } from "./reading/navigation";
 import type { ChapterNavItem, ReadingSource, ReadingTarget, ReadingWork } from "./reading/navigation";
+import { clearFavoriteRecommendationProfile } from "./recommend/favoriteRecommend";
 import { readStorage, writeStorage } from "./utils/storage";
 import { decodeUtf8Base64 } from "./utils/utf8Base64";
 
@@ -115,8 +118,10 @@ function homeTitle(sub: HomeSub) {
   }
 }
 
-// 静默补登的上限：避免接口持续报失效时无限重登刷屏
-const MAX_SILENT_LOGIN = 3;
+const MAX_SILENT_LOGIN = 2;
+const SILENT_LOGIN_COOLDOWN_MS = 30_000;
+const SILENT_LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const AUTH_EXPIRED_TOAST_INTERVAL_MS = 15_000;
 /**
  * 单次自动登录的等待上限。
  *
@@ -126,34 +131,12 @@ const MAX_SILENT_LOGIN = 3;
  */
 const SILENT_LOGIN_TIMEOUT_MS = 25_000;
 
-/** 超时文案：用来把它和「账号密码错误」区分开。 */
 const SILENT_LOGIN_TIMEOUT_MESSAGE = "自动登录超时，请手动登录";
 
-/**
- * 网络/服务端层面的失败：不代表凭据失效，保留凭据下次再试。
- *
- * 原生侧 `login` 的错误串都在这张表里：`request failed: …`（连接/DNS/超时）、
- * `http status 5xx`（服务端）、`body indicates invalid domain`（试到了假域名）、
- * `invalid json response`（被劫持/返回了 HTML 拦截页）。只有后端明确回了
- * `code != 200` 的账号密码错误才落到「真失效」那一支。
- */
-function isTransientLoginError(message: string): boolean {
-  const m = message.toLowerCase();
-  return (
-    message.includes("超时") ||
-    m.includes("timeout") ||
-    m.includes("timed out") ||
-    m.includes("request failed") ||
-    m.includes("connect") ||
-    m.includes("http status") ||
-    m.includes("network") ||
-    m.includes("dns") ||
-    m.includes("offline") ||
-    m.includes("failed to fetch") ||
-    m.includes("invalid domain") ||
-    m.includes("invalid json response") ||
-    m.includes("failed reading response body")
-  );
+function credentialsRejected(message: string): boolean {
+  if (/^(?:request failed:|invalid json response|HTTP(?:_STATUS=| )5\d\d\b)/i.test(message)) return false;
+  return /(?:用户名|用戶名|使用者名稱|[帳账帐][號号]|帳戶|密码|密碼|帳密).{0,16}(?:错误|錯誤|不正确|不正確|不符|不存在|无效|無效)/.test(message)
+    || /(?:invalid|incorrect|wrong)\s+(?:username|user name|password|credentials)|(?:username|user name|password|credentials)\s+(?:(?:is|are)\s+)?(?:invalid|incorrect|wrong)|(?:user|account)\s+(?:not found|does not exist)/i.test(message);
 }
 
 function withTimeout<T>(task: Promise<T>, timeoutMs: number, message: string): Promise<T> {
@@ -237,7 +220,7 @@ function clearBackendSession(): void {
 function HomeLayout(props: {
   session: Session;
   onLogout: () => void;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
   ensureLogin: () => Promise<boolean>;
 }) {
   const location = useLocation();
@@ -279,7 +262,7 @@ function HomeLayout(props: {
               <Routes>
                 <Route
                   path="home"
-                  element={<HomeRoute session={props.session} onAuthExpired={props.onAuthExpired} />}
+                  element={<HomeRoute session={props.session} onAuthExpired={props.onAuthExpired} onRequireLogin={props.onLogout} />}
                 />
                 <Route
                   path="favorites"
@@ -324,7 +307,7 @@ function HomeLayout(props: {
   );
 }
 
-function HomeRoute(props: { session: Session; onAuthExpired: () => void }) {
+function HomeRoute(props: { session: Session; onAuthExpired: () => Promise<boolean>; onRequireLogin: () => void }) {
   const navigate = useNavigate();
   const location = useLocation();
   const fromPath = `${location.pathname}${location.search}`;
@@ -336,10 +319,10 @@ function HomeRoute(props: { session: Session; onAuthExpired: () => void }) {
     [fromPath, navigate],
   );
 
-  return <HomePage session={props.session} onAuthExpired={props.onAuthExpired} onOpenComic={openComic} />;
+  return <HomePage session={props.session} onAuthExpired={props.onAuthExpired} onRequireLogin={props.onRequireLogin} onOpenComic={openComic} />;
 }
 
-function FavoritesRoute(props: { session: Session; onAuthExpired: () => void }) {
+function FavoritesRoute(props: { session: Session; onAuthExpired: () => Promise<boolean> }) {
   const navigate = useNavigate();
   const location = useLocation();
   const fromPath = `${location.pathname}${location.search}`;
@@ -400,7 +383,7 @@ function CachedRoute(props: { session: Session }) {
   return <CachedPage session={props.session} onOpenComic={openComic} onOpenReader={openReader} />;
 }
 
-function HistoryRoute(props: { session: Session; onAuthExpired: () => void }) {
+function HistoryRoute(props: { session: Session; onAuthExpired: () => Promise<boolean> }) {
   const navigate = useNavigate();
   const location = useLocation();
   const fromPath = `${location.pathname}${location.search}`;
@@ -440,7 +423,7 @@ function LegacySearchRedirect() {
   return <Navigate to={`/home/home?${params}`} replace />;
 }
 
-function DetailRoute(props: { session: Session; onAuthExpired: () => void }) {
+function DetailRoute(props: { session: Session; onAuthExpired: () => Promise<boolean> }) {
   const { aid } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -480,7 +463,7 @@ function DetailRoute(props: { session: Session; onAuthExpired: () => void }) {
   );
 }
 
-function ReadingRoute(props: { session: Session }) {
+function ReadingRoute(props: { session: Session; onAuthExpired: () => Promise<boolean> }) {
   const { aid, chapterId } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -506,6 +489,7 @@ function ReadingRoute(props: { session: Session }) {
   return (
     <ReadingPage
       session={props.session}
+      onAuthExpired={props.onAuthExpired}
       aid={workId}
       chapterId={chapterId}
       chapterTitle={chapterTitle}
@@ -542,58 +526,76 @@ function ReadingRoute(props: { session: Session }) {
 
 function AppRoutes() {
   const [session, setSession] = useState<Session | null>(() => loadSession());
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const navigate = useNavigate();
   const { showToast } = useToast();
   const autoSignRef = useRef<string | null>(null);
   const startupLoginTriedRef = useRef(false);
-  const silentLoginCountRef = useRef(0);
+  const silentLoginAttemptsRef = useRef<number[]>([]);
+  const lastSilentLoginSuccessRef = useRef<number | null>(null);
+  const lastAuthExpiredToastRef = useRef<number | null>(null);
   const silentLoginInFlightRef = useRef<Promise<boolean> | null>(null);
   const [startupCheckDone, setStartupCheckDone] = useState(
     () => isAccountSession(session),
   );
 
   const onLoggedIn = useCallback((s: Session) => {
-    silentLoginCountRef.current = 0;
+    silentLoginAttemptsRef.current = [];
+    lastSilentLoginSuccessRef.current = null;
+    lastAuthExpiredToastRef.current = null;
     // A fresh manual login gets one fresh automatic check-in attempt.
     autoSignRef.current = null;
+    sessionRef.current = s;
     setSession(s);
   }, []);
 
   const onLogout = useCallback(() => {
+    const current = sessionRef.current;
+    if (isAccountSession(current)) {
+      const uid = String(current.user.uid).trim();
+      clearFavoriteIds(uid);
+      clearFavoriteRecommendationProfile(uid);
+      favoriteFeedRevision.current += 1;
+    }
     autoSignRef.current = null;
+    sessionRef.current = null;
     clearSession();
     clearBackendSession();
     setSession(null);
   }, []);
 
-  /**
-   * 用已保存的账密静默补登。
-   *
-   * resolve(true) 表示最终拿到了可用会话；resolve(false) 表示没有可用凭据或补登失败
-   * （失败时会把会话清空，让路由回到登录页）。页面可以 await 它再决定下一步，
-   * 而不必只靠「会话被顶掉」这条间接路径。
-   *
-   * 并发去重：已经有一次补登在飞就复用同一次请求。否则 StrictMode 的 effect
-   * 双调用、或多个页面同时撞上登录失效，会发出重复的 login。
-   */
-  const silentReLogin = useCallback((): Promise<boolean> => {
+  // Concurrent 401s can await the same login and retry with its persisted cookies.
+  const silentReLogin = useCallback(async (onUnavailable?: () => void): Promise<boolean> => {
     const inflight = silentLoginInFlightRef.current;
     if (inflight) return inflight;
+
+    const now = Date.now();
+    const lastSuccess = lastSilentLoginSuccessRef.current;
+    const attempts = silentLoginAttemptsRef.current.filter((time) => now - time < SILENT_LOGIN_WINDOW_MS);
+    silentLoginAttemptsRef.current = attempts;
+    if ((lastSuccess !== null && now - lastSuccess < SILENT_LOGIN_COOLDOWN_MS) || attempts.length >= MAX_SILENT_LOGIN) {
+      onUnavailable?.();
+      return false;
+    }
 
     let username = "";
     let password = "";
     try {
-      if (readStorage("jm_save_password") !== "1") return Promise.resolve(false);
-      if (readStorage("jm_auto_login") !== "1") return Promise.resolve(false);
-      username = readStorage("jm_login_username") ?? "";
-      const raw = readStorage("jm_login_password_b64") ?? "";
-      if (raw) password = decodeUtf8Base64(raw);
+      if (readStorage("jm_save_password") === "1" && readStorage("jm_auto_login") === "1") {
+        username = readStorage("jm_login_username") ?? "";
+        const raw = readStorage("jm_login_password_b64") ?? "";
+        if (raw) password = decodeUtf8Base64(raw);
+      }
     } catch {
-      return Promise.resolve(false);
+      // Unreadable saved credentials are unavailable.
     }
-    if (!username.trim() || !password) return Promise.resolve(false);
-    if (silentLoginCountRef.current >= MAX_SILENT_LOGIN) return Promise.resolve(false);
-    silentLoginCountRef.current += 1;
+    const current = sessionRef.current;
+    if (!username.trim() || !password) {
+      onUnavailable?.();
+      return false;
+    }
+    attempts.push(now);
 
     const pending = (async () => {
       try {
@@ -603,29 +605,27 @@ function AppRoutes() {
           SILENT_LOGIN_TIMEOUT_MS,
           SILENT_LOGIN_TIMEOUT_MESSAGE,
         );
+        if (sessionRef.current !== current) return false;
         const nextSession: Session = { ...result, savedAt: Date.now() };
-        silentLoginCountRef.current = 0;
+        if (!isAccountSession(nextSession)) throw new Error("未收到有效的账号会话");
+        if (isAccountSession(current) && String(current.user.uid) !== String(nextSession.user.uid)) {
+          throw new Error("保存的登录账号与当前会话不一致");
+        }
         saveSession(nextSession);
+        lastSilentLoginSuccessRef.current = nextSession.savedAt;
+        sessionRef.current = nextSession;
         setSession(nextSession);
         showToast({ ok: true, text: "登录态已自动刷新" });
         return true;
       } catch (e) {
+        if (sessionRef.current !== current) return false;
         const msg = e instanceof Error ? e.message : String(e);
-        // 超时/断网 ≠ 账号失效。以前这里一律 clearSession，于是冷启动赶上
-        // 域名探测慢、或刚好没网，就会被当成「登录态失效」，把凭据一起清掉，
-        // 表现就是「开机进不去、要手动登」。这类失败只提示，保留凭据下次再试。
-        if (isTransientLoginError(msg)) {
-          silentLoginCountRef.current = Math.max(0, silentLoginCountRef.current - 1);
+        if (credentialsRejected(msg)) {
+          showToast({ ok: false, text: `自动登录失败：${msg}` });
+          onLogout();
+        } else {
           showToast({ ok: false, text: `自动登录未完成：${msg}` });
-          // 手里已有的会话（哪怕是旧的）继续留着，别把用户踢回登录页。
-          return isUsableSession(session);
         }
-        showToast({ ok: false, text: `自动登录失败：${msg}` });
-        // 账号/密码这类真失效才真正退回登录页；不再把「自动登录」关掉，
-        // 否则下次启动就再也不会自动登录了。
-        clearSession();
-        clearBackendSession();
-        setSession(null);
         return false;
       } finally {
         silentLoginInFlightRef.current = null;
@@ -634,7 +634,7 @@ function AppRoutes() {
 
     silentLoginInFlightRef.current = pending;
     return pending;
-  }, [showToast]);
+  }, [onLogout, showToast]);
 
   /**
    * 确保当前是「能拉数据」的会话：已经有就直接返回 true，否则尝试静默补登。
@@ -642,15 +642,19 @@ function AppRoutes() {
    */
   const ensureLogin = useCallback((): Promise<boolean> => {
     // 只有「真实账号」会话才算已登录；游客会话同样要触发补登
-    if (isAccountSession(session)) return Promise.resolve(true);
+    if (isAccountSession(sessionRef.current)) return Promise.resolve(true);
     return silentReLogin();
-  }, [session, silentReLogin]);
-
-  const onAuthExpired = useCallback(() => {
-    // 登录态失效时先用已保存的账密补登，成功就留在当前页面；
-    // 只有没有可用凭据（或补登失败）时才清空并回登录页。
-    void silentReLogin();
   }, [silentReLogin]);
+
+  const onAuthExpired = useCallback((): Promise<boolean> => (
+    silentReLogin(() => {
+      const now = Date.now();
+      const lastToast = lastAuthExpiredToastRef.current;
+      if (lastToast !== null && now - lastToast < AUTH_EXPIRED_TOAST_INTERVAL_MS) return;
+      lastAuthExpiredToastRef.current = now;
+      showToast({ ok: false, text: "登录已过期，请前往「我的」重新登录" });
+    })
+  ), [showToast, silentReLogin]);
 
   useEffect(() => {
     if (startupLoginTriedRef.current) return;
@@ -755,7 +759,7 @@ function AppRoutes() {
         path="/reading/:aid/:chapterId"
         element={
           <RequireSession session={session}>
-            <ReadingRoute session={session!} />
+            <ReadingRoute session={session!} onAuthExpired={onAuthExpired} />
           </RequireSession>
         }
       />

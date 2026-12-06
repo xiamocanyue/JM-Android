@@ -4,6 +4,7 @@ import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 
 import { isAccountSession, type Session } from "../auth/session";
 import { refreshCachedAlbums } from "../cache/cachedAlbums";
+import ConfirmDialog from "../components/ConfirmDialog";
 import ToggleSwitch from "../components/ToggleSwitch";
 import TouchSafeSlider from "../components/TouchSafeSlider";
 import {
@@ -197,6 +198,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   const [cacheError, setCacheError] = useState("");
   const [cacheRefreshing, setCacheRefreshing] = useState(false);
   const [cacheCleaning, setCacheCleaning] = useState(false);
+  const [confirmCacheCleanup, setConfirmCacheCleanup] = useState(false);
   const [cacheDetailOpen, setCacheDetailOpen] = useState(false);
   const [cacheItems, setCacheItems] = useState<ReadCacheComicStats[]>([]);
   const [cacheItemDeleting, setCacheItemDeleting] = useState<Record<string, boolean>>({});
@@ -495,16 +497,22 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   };
 
   const cleanupCache = async () => {
+    if (cacheCleaning) return;
     setCacheCleaning(true);
     setCacheError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       const stats = await invoke<ReadCacheStats>("api_read_cache_cleanup");
-      const items = await invoke<ReadCacheComicStats[]>("api_read_cache_list");
       setCacheStats(stats);
-      setCacheItems(Array.isArray(items) ? items : []);
-      showToast({ ok: true, text: "已清除全部阅读缓存" });
       void refreshCachedAlbums();
+      if (stats.totalComics > 0 || stats.totalFiles > 0) {
+        const items = await invoke<ReadCacheComicStats[]>("api_read_cache_list");
+        setCacheItems(Array.isArray(items) ? items : []);
+        throw new Error("仍有部分阅读缓存未清除");
+      }
+      setCacheItems([]);
+      setConfirmCacheCleanup(false);
+      showToast({ ok: true, text: "已清除全部阅读缓存" });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setCacheError(msg);
@@ -824,11 +832,21 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
             <button
               type="button"
               className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm text-red-600 hover:bg-zinc-50 disabled:opacity-60"
-              onClick={() => void cleanupCache()}
+              onClick={() => setConfirmCacheCleanup(true)}
               disabled={cacheRefreshing || cacheCleaning}
             >
               清除缓存
             </button>
+            <ConfirmDialog
+              open={confirmCacheCleanup}
+              title="确认清除全部缓存"
+              description="将删除所有已缓存的漫画图片和离线元数据（阅读进度不会被清除），确定继续吗？"
+              confirmLabel="确认清除"
+              danger
+              busy={cacheCleaning}
+              onConfirm={() => void cleanupCache()}
+              onCancel={() => setConfirmCacheCleanup(false)}
+            />
             <button
               type="button"
               className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-600 hover:bg-zinc-50"

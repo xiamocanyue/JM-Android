@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import useSWR from "swr";
 import { ArrowLeft, BookOpen, Download, FolderDown, Loader2, X } from "lucide-react";
 
-import type { Session } from "../auth/session";
-import { isAuthExpiredError } from "../auth/errors";
+import { loadSession, type Session } from "../auth/session";
+import { actionErrorText, isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import { refreshCachedAlbums } from "../cache/cachedAlbums";
+import { isKnownFavorite, parseFavoriteFlag, recordFavoriteIds, setFavoriteId, subscribeFavoriteIds } from "../cache/favoriteIds";
 import Button from "../components/Button";
 import { useToast } from "../components/Toast";
 import { getImgBase } from "../config/endpoints";
@@ -38,7 +39,7 @@ import { createDetailAdapter } from "../sources/detailAdapter";
 import Loading from "../components/Loading";
 import CoverImage from "../components/CoverImage";
 import Modal from "../components/Modal";
-import { favoriteFeedRevision } from "../hooks/useAlbumFeed";
+import { favoriteFeedRevision, parseAlbumPage } from "../hooks/useAlbumFeed";
 import { saveAlbumTagsCache } from "../recommend/favoriteRecommend";
 
 type Album = {
@@ -48,7 +49,7 @@ type Album = {
   author?: unknown;
   tags?: string[];
   description?: string;
-  is_favorite?: boolean;
+  is_favorite?: unknown;
   likes?: number | string;
   total_views?: number | string;
   comment_total?: number | string;
@@ -225,10 +226,13 @@ export default function ComicDetailPage(props: {
   session: Session;
   aid: string;
   onBack: () => void;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
   onOpenSearch: (query: string) => void;
   onOpenReader: (target: ReadingTarget, startPage?: number) => void;
 }) {
+  const uid = String(props.session.user.uid).trim();
+  const cookiesRef = useRef(props.session.cookies);
+  cookiesRef.current = props.session.cookies;
   // The adapter normalises the album into the shape the rest of this screen
   // already understands, so only the genuinely different operations (comments,
   // favourite, cache-all, …) go through it.
@@ -237,6 +241,7 @@ export default function ComicDetailPage(props: {
     [props.session.cookies],
   );
   const [toggleBusy, setToggleBusy] = useState(false);
+  const favoriteActionRef = useRef(false);
   const [favSheetOpen, setFavSheetOpen] = useState(false);
   const [favFolders, setFavFolders] = useState<Array<{ id: string; name: string }>>([]);
   const [favFoldersLoading, setFavFoldersLoading] = useState(false);
@@ -283,19 +288,18 @@ export default function ComicDetailPage(props: {
     isValidating,
     mutate,
   } = useSWR(
-    ["album", props.aid, props.session.cookies],
+    ["album", props.aid, uid],
     async () => {
-      const result = await adapter.loadAlbum({ aid: props.aid });
+      const result = await retryAfterAuthRefresh(
+        () => createDetailAdapter({ cookies: loadSession()?.cookies ?? cookiesRef.current }).loadAlbum({ aid: props.aid }),
+        props.onAuthExpired,
+      );
       setUsingOfflineAlbum(result.fromCache);
       return result.album;
     },
     {
       revalidateOnFocus: false,
-      onError: (err) => {
-        if (isAuthExpiredError(err)) {
-          props.onAuthExpired();
-        }
-      },
+      shouldRetryOnError: (error) => !isAuthExpiredError(error),
     },
   );
   const album = (albumData as Album) ?? null;
@@ -304,6 +308,15 @@ export default function ComicDetailPage(props: {
     [album, props.aid],
   );
   const rootAid = readingWork.workId || props.aid;
+  const favoriteAids = useMemo(() => [props.aid, rootAid, ...readingWork.aliases], [props.aid, readingWork.aliases, rootAid]);
+  const subscribeFavorites = useCallback((listener: () => void) => subscribeFavoriteIds(uid, listener), [uid]);
+  const getKnownFavorite = useCallback(() => isKnownFavorite(uid, favoriteAids), [favoriteAids, uid]);
+  const knownFavorite = useSyncExternalStore(subscribeFavorites, getKnownFavorite);
+  const albumFavorite = parseFavoriteFlag(album?.is_favorite);
+  const isFavorite = knownFavorite ?? (albumFavorite === true);
+  useEffect(() => {
+    if (albumFavorite === true && knownFavorite !== false) recordFavoriteIds(uid, favoriteAids);
+  }, [albumFavorite, favoriteAids, knownFavorite, uid]);
   const chapters = readingWork.chapters;
   const isSingle = Boolean(album) && readingWork.kind === "single";
 
@@ -332,13 +345,14 @@ export default function ComicDetailPage(props: {
     mutate: mutateComments,
   } = useSWR(
     album && rootAid && !usingOfflineAlbum && adapter.loadComments
-      ? ["comments", rootAid, commentPage, props.session.cookies]
+      ? ["comments", rootAid, commentPage, uid]
       : null,
     async ([, aid, page]) => {
-      const result = await adapter.loadComments!({
-        aid: String(aid),
-        page: Number(page) || 1,
-      });
+      const result = await retryAfterAuthRefresh(() =>
+        createDetailAdapter({ cookies: loadSession()?.cookies ?? cookiesRef.current }).loadComments!({
+          aid: String(aid),
+          page: Number(page) || 1,
+        }), props.onAuthExpired);
       return {
         list: result.list.map((comment) => ({
           CID: comment.id,
@@ -365,11 +379,7 @@ export default function ComicDetailPage(props: {
     {
       keepPreviousData: true,
       revalidateOnFocus: false,
-      onError: (err) => {
-        if (isAuthExpiredError(err)) {
-          props.onAuthExpired();
-        }
-      },
+      shouldRetryOnError: (error) => !isAuthExpiredError(error),
     },
   );
 
@@ -391,30 +401,21 @@ export default function ComicDetailPage(props: {
     setFavFoldersError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const data = await invoke<any>("api_favorites", {
+      const data = await retryAfterAuthRefresh(() => invoke<any>("api_favorites", {
         page: "1",
         sort: "mr",
         folderId: "0",
-        cookies: props.session.cookies,
-      });
-      const list = Array.isArray(data?.folder_list) ? data.folder_list : [];
-      const folders = list
-        .map((f: any) => ({
-          id: f?.FID != null ? String(f.FID) : "",
-          name: typeof f?.name === "string" ? f.name : "",
-        }))
-        .filter((f: { id: string; name: string }) => f.id && f.name);
-      setFavFolders(folders);
+        cookies: loadSession()?.cookies ?? cookiesRef.current,
+      }), props.onAuthExpired);
+      const { items, folders } = parseAlbumPage(data, "收藏");
+      recordFavoriteIds(uid, items.map((item) => item.aid));
+      setFavFolders(folders ?? []);
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      setFavFoldersError(e instanceof Error ? e.message : String(e));
+      setFavFoldersError(requestErrorText(e));
     } finally {
       setFavFoldersLoading(false);
     }
-  }, [props.onAuthExpired, props.session.cookies]);
+  }, [props.onAuthExpired, uid]);
 
   useEffect(() => {
     if (!favSheetOpen) return;
@@ -432,19 +433,9 @@ export default function ComicDetailPage(props: {
     if (!isSingle) return "";
     return toNavigationId(chapters[0]?.id) || rootAid;
   }, [chapters, isSingle, rootAid]);
-  const errorText =
-    albumError && !isAuthExpiredError(albumError)
-      ? albumError instanceof Error
-        ? albumError.message
-        : String(albumError)
-      : "";
+  const errorText = albumError ? requestErrorText(albumError) : "";
   const loading = isValidating && !album;
-  const commentErrorText =
-    commentError && !isAuthExpiredError(commentError)
-      ? commentError instanceof Error
-        ? commentError.message
-        : String(commentError)
-      : "";
+  const commentErrorText = commentError ? requestErrorText(commentError) : "";
   const commentLoading = commentValidating && !commentData;
   const commentList: CommentItem[] = Array.isArray(commentData?.list) ? commentData.list : [];
   const commentTotal = useMemo(() => {
@@ -564,6 +555,12 @@ export default function ComicDetailPage(props: {
     }
   }, [readingWork.aliases, showToast]);
 
+  const updateFavorite = useCallback((favorited: boolean) => {
+    setFavoriteId(uid, rootAid, favorited, favoriteAids);
+    favoriteFeedRevision.current += 1;
+    void mutate((current) => current ? { ...current, is_favorite: favorited } : current, { revalidate: false });
+  }, [favoriteAids, mutate, rootAid, uid]);
+
   /**
    * Saves the album into the chosen favourites folder.
    *
@@ -572,18 +569,19 @@ export default function ComicDetailPage(props: {
    */
   const saveToFavoriteFolder = useCallback(
     async (folderId: string, folderName: string) => {
-      if (!album) return;
-      const wasFavorite = Boolean(album.is_favorite);
+      if (!album || favoriteActionRef.current) return;
+      const wasFavorite = isFavorite;
       if (folderId === "0" && wasFavorite) {
         setFavSheetOpen(false);
         return;
       }
+      favoriteActionRef.current = true;
       setFavBusyFolderId(folderId);
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         if (!wasFavorite) {
           await adapter.toggleFavorite({ aid: rootAid });
-          favoriteFeedRevision.current += 1;
+          updateFavorite(true);
         }
         if (folderId !== "0") {
           await invoke("api_favorite_folder_move", {
@@ -593,49 +591,43 @@ export default function ComicDetailPage(props: {
           });
           favoriteFeedRevision.current += 1;
         }
-        await mutate();
         setFavSheetOpen(false);
         showToast({
           ok: true,
           text: wasFavorite ? `已移动到「${folderName}」` : `已收藏到「${folderName}」`,
         });
       } catch (e) {
-        if (isAuthExpiredError(e)) {
-          props.onAuthExpired();
-          return;
-        }
-        const msg = e instanceof Error ? e.message : String(e);
+        const msg = await actionErrorText(e, props.onAuthExpired);
         showToast({ ok: false, text: `收藏失败：${msg}` });
       } finally {
+        favoriteActionRef.current = false;
         setFavBusyFolderId("");
       }
     },
-    [album, mutate, props.onAuthExpired, props.session.cookies, rootAid, showToast],
+    [adapter, album, isFavorite, props.onAuthExpired, props.session.cookies, rootAid, showToast, updateFavorite],
   );
 
   const toggleFavorite = useCallback(async () => {
-    if (!album) return;
+    if (!album || favoriteActionRef.current) return;
+    const nextFavorite = !isFavorite;
+    favoriteActionRef.current = true;
     setToggleBusy(true);
     try {
       await adapter.toggleFavorite({ aid: rootAid });
-      favoriteFeedRevision.current += 1;
-      await mutate();
+      updateFavorite(nextFavorite);
       setFavSheetOpen(false);
       showToast({
         ok: true,
-        text: adapter.capabilities.favoriteFolders ? "已取消收藏" : "已添加到收藏",
+        text: nextFavorite ? "已添加到收藏" : "已取消收藏",
       });
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      const msg = e instanceof Error ? e.message : String(e);
-      showToast({ ok: false, text: `取消收藏失败：${msg}` });
+      const msg = await actionErrorText(e, props.onAuthExpired);
+      showToast({ ok: false, text: nextFavorite ? `收藏失败：${msg}` : `取消收藏失败：${msg}` });
     } finally {
+      favoriteActionRef.current = false;
       setToggleBusy(false);
     }
-  }, [album, mutate, props.onAuthExpired, props.session.cookies, rootAid, showToast]);
+  }, [adapter, album, isFavorite, props.onAuthExpired, rootAid, showToast, updateFavorite]);
 
   const createFavoriteFolder = useCallback(async () => {
     const name = newFavFolderName.trim();
@@ -649,12 +641,7 @@ export default function ComicDetailPage(props: {
       await loadFavoriteFolders();
       showToast({ ok: true, text: `已新建收藏夹「${name}」` });
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      const msg = e instanceof Error ? e.message : String(e);
-      setFavFoldersError(msg);
+      setFavFoldersError(await actionErrorText(e, props.onAuthExpired));
     } finally {
       setFavCreating(false);
     }
@@ -678,11 +665,7 @@ export default function ComicDetailPage(props: {
         text: result.failed === 0 ? "缓存下载完成" : `缓存完成，失败 ${result.failed} 张`,
       });
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = await actionErrorText(e, props.onAuthExpired);
       showToast({ ok: false, text: `缓存失败：${msg}` });
     } finally {
       setCacheDownloading(false);
@@ -795,7 +778,7 @@ export default function ComicDetailPage(props: {
         wantPdfMerged: exportPdfMerged,
         exportKey: key,
       });
-      if (isAuthExpiredError(result)) return;
+      if (isAuthExpiredError(result)) throw result;
 
       const pdfCount = (result?.pdfs?.length ?? 0) + (result?.merged ? 1 : 0);
       const skipped: string[] = Array.isArray(result?.skipped) ? result.skipped : [];
@@ -834,11 +817,7 @@ export default function ComicDetailPage(props: {
         showToast({ ok: true, text: "导出完成" });
       }
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = await actionErrorText(e, props.onAuthExpired);
       if (msg.includes("cancelled")) {
         setExportSummary("已取消导出");
       } else {
@@ -888,11 +867,7 @@ export default function ComicDetailPage(props: {
       await Promise.all([mutateComments(), mutate()]);
       showToast({ ok: true, text: "评论已发送" });
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = await actionErrorText(e, props.onAuthExpired);
       setCommentActionError(msg);
       showToast({ ok: false, text: `发表评论失败：${msg}` });
     } finally {
@@ -1004,7 +979,7 @@ export default function ComicDetailPage(props: {
               }}
             >
               {adapter.capabilities.favoriteFolders
-                ? album?.is_favorite
+                ? isFavorite
                   ? "已收藏 · 移动"
                   : "收藏"
                 : "收藏"}
@@ -1039,7 +1014,7 @@ export default function ComicDetailPage(props: {
           <div className="rounded-lg bg-white p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <div className="text-sm font-medium text-zinc-900">
-                {album?.is_favorite ? "移动到收藏夹" : "收藏到收藏夹"}
+                {isFavorite ? "移动到收藏夹" : "收藏到收藏夹"}
               </div>
               <button
                 type="button"
@@ -1061,11 +1036,11 @@ export default function ComicDetailPage(props: {
               <div className="text-sm text-zinc-500">正在读取收藏夹…</div>
             ) : (
               <div className="flex flex-wrap gap-2">
-                {!album?.is_favorite ? (
+                {!isFavorite ? (
                   <button
                     type="button"
                     className="inline-flex h-8 items-center gap-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
-                    disabled={!!favBusyFolderId}
+                    disabled={toggleBusy || !!favBusyFolderId}
                     onClick={() => void saveToFavoriteFolder("0", "默认收藏夹")}
                   >
                     {favBusyFolderId === "0" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
@@ -1077,7 +1052,7 @@ export default function ComicDetailPage(props: {
                     key={folder.id}
                     type="button"
                     className="inline-flex h-8 items-center gap-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
-                    disabled={!!favBusyFolderId}
+                    disabled={toggleBusy || !!favBusyFolderId}
                     onClick={() => void saveToFavoriteFolder(folder.id, folder.name)}
                   >
                     {favBusyFolderId === folder.id ? (
@@ -1088,7 +1063,7 @@ export default function ComicDetailPage(props: {
                 ))}
                 {favFolders.length === 0 ? (
                   <div className="text-sm text-zinc-500">
-                    {album?.is_favorite
+                    {isFavorite
                       ? "还没有其它收藏夹，先在下面新建一个。"
                       : "还没有自定义收藏夹，先收藏到默认收藏夹也可以。"}
                   </div>
@@ -1112,7 +1087,7 @@ export default function ComicDetailPage(props: {
                 {favCreating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                 新建
               </button>
-              {album?.is_favorite ? (
+              {isFavorite ? (
                 <button
                   type="button"
                   className="inline-flex h-8 items-center gap-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] text-red-600 hover:bg-zinc-50 disabled:opacity-60"

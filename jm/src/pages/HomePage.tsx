@@ -3,8 +3,8 @@ import { useSearchParams } from "react-router-dom";
 import useSWR from "swr";
 import { ChevronRight, RefreshCw } from "lucide-react";
 
-import { isAccountSession, type Session } from "../auth/session";
-import { isAuthExpiredError } from "../auth/errors";
+import { isAccountSession, loadSession, type Session } from "../auth/session";
+import { isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import AlbumFeedFooter from "../components/AlbumFeedFooter";
 import AlbumGridCard from "../components/AlbumGridCard";
 import BackToTopButton from "../components/BackToTopButton";
@@ -153,16 +153,18 @@ function HomeFeedSkeleton(props: { viewMode: ViewMode }) {
 function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilter, onModeChange, onFilterChange, recommendations, refreshRecommendations }: {
   feedKey: string;
   session: Session;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
   onOpenComic: OpenHomeComic;
   mode: FeedMode;
   homeFilter: HomeFilter;
   onModeChange: (mode: FeedMode) => void;
   onFilterChange: (filter: HomeFilter) => void;
   recommendations: (openComic: (aid: string) => void) => ReactNode;
-  refreshRecommendations: () => Promise<unknown>;
+  refreshRecommendations: (forceFavoritesRefresh: boolean) => Promise<unknown>;
 }) {
   const { cookies } = session;
+  const cookiesRef = useRef(cookies);
+  cookiesRef.current = cookies;
   const [position] = useState(() => feedSnapshots.get(feedKey));
   const [viewMode, setViewMode] = usePersistedViewMode(HOME_VIEW_KEY, "card");
   const latest = mode.sort === "mr";
@@ -171,7 +173,7 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
   const fetchPage = useCallback(async (page: number): Promise<AlbumFeedPage> => {
     const { invoke } = await import("@tauri-apps/api/core");
     const raw = await invoke<unknown>("api_category_search", {
-      category: "0", sort: mode.sort, page: String(page), cookies,
+      category: "0", sort: mode.sort, page: String(page), cookies: loadSession()?.cookies ?? cookiesRef.current,
     });
     const list = extractList(raw);
     const cards = list.filter(isRecord).map(normalizeFeedItem);
@@ -188,7 +190,7 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
       // An unmatched page can still lead to matches on later server pages.
       pageKey: cards.map(({ aid }) => aid).join(","),
     };
-  }, [cookies, filtered, homeFilter, mode.sort]);
+  }, [filtered, homeFilter, mode.sort]);
 
   const { feed, busy, failure, refresh: refreshFeed, loadMore, retry } = useAlbumFeed(
     fetchPage, onAuthExpired, position?.feed, { maxPagesPerFill: filtered ? 5 : 4 },
@@ -241,7 +243,7 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
     window.scrollTo({ top: 0, behavior: "instant" });
     scrollY.current = window.scrollY;
     const pendingFeed = refreshFeed();
-    void refreshRecommendations();
+    void refreshRecommendations(true);
     await pendingFeed;
   };
 
@@ -375,9 +377,10 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
   );
 }
 
-export default function HomePage({ session, onAuthExpired, onOpenComic }: {
+export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpenComic }: {
   session: Session;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
+  onRequireLogin?: () => void;
   onOpenComic: OpenHomeComic;
 }) {
   const [searchParams] = useSearchParams();
@@ -395,34 +398,38 @@ export default function HomePage({ session, onAuthExpired, onOpenComic }: {
   }, [homeFilter]);
 
   const accountSession = isAccountSession(session);
-  const forceRecommendationRefresh = useRef(false);
+  const recommendationRefresh = useRef<{ uid: string; forceFavoritesRefresh: boolean } | null>(null);
   const { data, error, isLoading, isValidating, mutate: mutateRecommendations } = useSWR(
-    !searchActive && accountSession ? ["home-recommend", uid, session.cookies] : null,
-    () => getFavoriteRecommendations(session, forceRecommendationRefresh.current),
+    !searchActive && accountSession ? ["home-recommend", uid] : null,
+    () => {
+      const refresh = recommendationRefresh.current?.uid === uid ? recommendationRefresh.current : null;
+      return retryAfterAuthRefresh(
+        () => getFavoriteRecommendations(loadSession() ?? session, Boolean(refresh), refresh?.forceFavoritesRefresh),
+        onAuthExpired,
+      );
+    },
     {
       revalidateOnFocus: false,
+      revalidateOnReconnect: false,
       shouldRetryOnError: false,
-      onError: (err) => {
-        if (isAuthExpiredError(err)) onAuthExpired();
-      },
     },
   );
 
-  const refreshRecommendations = async () => {
-    if (!accountSession || forceRecommendationRefresh.current) return;
-    forceRecommendationRefresh.current = true;
+  const refreshRecommendations = async (forceFavoritesRefresh: boolean) => {
+    const pending = recommendationRefresh.current;
+    if (!accountSession || (pending?.uid === uid && (!forceFavoritesRefresh || pending.forceFavoritesRefresh))) return;
+    const request = { uid, forceFavoritesRefresh };
+    recommendationRefresh.current = request;
     try {
       // Revalidation uses SWR's error state and retains any existing data on failure.
       await mutateRecommendations();
     } finally {
-      forceRecommendationRefresh.current = false;
+      if (recommendationRefresh.current === request) recommendationRefresh.current = null;
     }
   };
 
-  const refreshing = isValidating && forceRecommendationRefresh.current;
-  const errorText = error && (isAuthExpiredError(error)
-    ? "登录已过期，请重新登录"
-    : (error instanceof Error ? error.message : String(error)).trim().split(/\r?\n/, 1)[0].slice(0, 120) || "推荐加载失败");
+  const refreshing = isValidating && recommendationRefresh.current?.uid === uid;
+  const errorText = error ? requestErrorText(error).trim().split(/\r?\n/, 1)[0].slice(0, 120) || "推荐加载失败" : undefined;
 
   return (
     <div className="flex min-w-0 flex-col gap-5 pb-2 pt-1">
@@ -454,7 +461,8 @@ export default function HomePage({ session, onAuthExpired, onOpenComic }: {
               refreshing={refreshing}
               errorText={errorText}
               emptyReason={data?.status === "no_favorites" ? "no_favorites" : "empty"}
-              onRefresh={() => void refreshRecommendations()}
+              onRefresh={() => void refreshRecommendations(false)}
+              onReLogin={isAuthExpiredError(error) ? onRequireLogin : undefined}
               onOpenComic={openComic}
             />
           )}

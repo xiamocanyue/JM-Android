@@ -1,6 +1,7 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 use std::collections::HashMap;
 use std::error::Error as _;
+use std::future::Future;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -304,13 +305,60 @@ struct ApiBaseLatency {
     status: Option<u16>,
 }
 
+#[derive(Clone, Default)]
+struct CancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelToken {
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn cancelled(&self) {
+        let mut notified = std::pin::pin!(self.notify.notified());
+        notified.as_mut().enable();
+        if !self.is_cancelled() {
+            notified.await;
+        }
+    }
+}
+
+async fn run_with_cancel<T>(
+    token: Option<&CancelToken>,
+    fut: impl Future<Output = T>,
+) -> Result<T, String> {
+    let Some(token) = token else {
+        return Ok(fut.await);
+    };
+    if token.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+
+    let mut cancel_fut = std::pin::pin!(token.cancelled());
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        if cancel_fut.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err("cancelled".to_string()));
+        }
+        fut.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
 #[derive(Default)]
 struct CancelRegistry {
-    map: Mutex<HashMap<String, (Arc<AtomicBool>, i64)>>,
+    map: Mutex<HashMap<String, (CancelToken, i64)>>,
 }
 
 impl CancelRegistry {
-    fn cleanup_locked(map: &mut HashMap<String, (Arc<AtomicBool>, i64)>, now: i64) {
+    fn cleanup_locked(map: &mut HashMap<String, (CancelToken, i64)>, now: i64) {
         // Keep memory bounded: drop tokens not touched for ~10 minutes.
         const TTL_SECS: i64 = 10 * 60;
         map.retain(|_, (_, ts)| now.saturating_sub(*ts) <= TTL_SECS);
@@ -329,7 +377,7 @@ impl CancelRegistry {
         }
     }
 
-    fn token_for(&self, key: &str) -> Arc<AtomicBool> {
+    fn token_for(&self, key: &str) -> CancelToken {
         let mut map = self.map.lock().unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -338,31 +386,13 @@ impl CancelRegistry {
         Self::cleanup_locked(&mut map, now);
         map.entry(key.to_string())
             .and_modify(|(_, ts)| *ts = now)
-            .or_insert_with(|| (Arc::new(AtomicBool::new(false)), now))
+            .or_insert_with(|| (CancelToken::default(), now))
             .0
             .clone()
     }
 
     fn cancel(&self, key: &str) {
-        let mut map = self.map.lock().unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        Self::cleanup_locked(&mut map, now);
-        let token = map
-            .entry(key.to_string())
-            .and_modify(|(t, ts)| {
-                t.store(true, Ordering::Relaxed);
-                *ts = now;
-            })
-            .or_insert_with(|| {
-                let t = Arc::new(AtomicBool::new(true));
-                (t, now)
-            })
-            .0
-            .clone();
-        token.store(true, Ordering::Relaxed);
+        self.token_for(key).cancel();
     }
 }
 
@@ -1024,13 +1054,15 @@ fn save_read_offline_meta<R: tauri::Runtime>(
 }
 
 fn update_read_cache_stats(app: tauri::AppHandle) -> Result<(), String> {
-    let started = Instant::now();
     let base = resolve_read_cache_dir(&app)?;
-    let read_dir = base.join("read");
-    if !read_dir.exists() {
-        return Ok(());
-    }
+    refresh_read_cache_stats(&base.join("read"), &resolve_data_dir()?)
+}
 
+fn refresh_read_cache_stats(
+    read_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<(), String> {
+    let started = Instant::now();
     let mut total_files = 0u64;
     let mut total_bytes = 0u64;
     let mut total_comics = 0u64;
@@ -1040,7 +1072,7 @@ fn update_read_cache_stats(app: tauri::AppHandle) -> Result<(), String> {
         .as_millis() as i64;
 
     let mut per_comic: Vec<ReadCacheComicStats> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&read_dir) {
+    if let Ok(entries) = std::fs::read_dir(read_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
@@ -1072,7 +1104,6 @@ fn update_read_cache_stats(app: tauri::AppHandle) -> Result<(), String> {
         elapsed_ms: started.elapsed().as_millis() as u64,
     };
 
-    let data_dir = resolve_data_dir()?;
     let db = sled::open(data_dir.join("cache-stats.sled"))
         .map_err(|e| format!("open cache stats db failed: {e}"))?;
     let summary_tree = db
@@ -1096,11 +1127,13 @@ fn update_read_cache_stats(app: tauri::AppHandle) -> Result<(), String> {
         let key = item.aid.as_bytes();
         let val =
             serde_json::to_vec(&item).map_err(|e| format!("encode comic stat failed: {e}"))?;
-        let _ = comics_tree.insert(key, val);
+        comics_tree
+            .insert(key, val)
+            .map_err(|e| format!("write comic stat failed: {e}"))?;
     }
 
-    let _ = summary_tree.flush();
-    let _ = comics_tree.flush();
+    db.flush()
+        .map_err(|e| format!("flush cache stats db failed: {e}"))?;
     Ok(())
 }
 
@@ -2213,6 +2246,151 @@ mod tests {
     static HTTP_CLIENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn cancelling_in_flight_future_wakes_it_and_drops_the_work() {
+        let registry = CancelRegistry::default();
+        let token = registry.token_for("read");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (work_tx, work_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                run_with_cancel(Some(&token), async move {
+                    started_tx.send(()).unwrap();
+                    work_rx.await.unwrap();
+                })
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(1), started_rx)
+                .await
+                .expect("work did not start")
+                .unwrap();
+            registry.cancel("read");
+            let result = tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("cancellation did not wake pending work")
+                .unwrap();
+            assert_eq!(result, Err("cancelled".to_string()));
+            assert!(work_tx.is_closed());
+        });
+    }
+
+    #[test]
+    fn pre_cancelled_token_returns_without_polling_work() {
+        let registry = CancelRegistry::default();
+        registry.cancel("read");
+        let token = registry.token_for("read");
+        let work = std::future::poll_fn(|_| -> std::task::Poll<()> {
+            panic!("pre-cancelled work was polled");
+        });
+        let mut result = std::pin::pin!(run_with_cancel(Some(&token), work));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(
+            result.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Err("cancelled".to_string()))
+        );
+    }
+
+    #[test]
+    fn login_cookies_use_trimmed_payload_avs_when_missing_or_blank() {
+        let payload = serde_json::json!({"s": "  payload-session  "});
+        let mut cookies = HashMap::new();
+        enrich_login_cookies(&mut cookies, &payload).unwrap();
+        assert_eq!(cookies.get("AVS").unwrap(), "payload-session");
+
+        let mut cookies = HashMap::from([("avs".to_string(), " ".to_string())]);
+        enrich_login_cookies(&mut cookies, &payload).unwrap();
+        assert_eq!(
+            cookies,
+            HashMap::from([("AVS".into(), "payload-session".into())])
+        );
+    }
+
+    #[test]
+    fn login_cookies_preserve_non_empty_header_avs() {
+        let mut cookies = HashMap::from([("avs".to_string(), "header-session".to_string())]);
+        let original = cookies.clone();
+        let payload = serde_json::json!({"s": "payload-session"});
+        enrich_login_cookies(&mut cookies, &payload).unwrap();
+        assert_eq!(cookies, original);
+    }
+
+    #[test]
+    fn login_cookies_reject_missing_session() {
+        for payload in [serde_json::json!({}), serde_json::json!({"s": "  "})] {
+            let mut cookies = HashMap::new();
+            assert_eq!(
+                enrich_login_cookies(&mut cookies, &payload),
+                Err("login succeeded without session cookies".to_string())
+            );
+            assert!(cookies.is_empty());
+        }
+    }
+
+    #[test]
+    fn chapter_requires_a_non_empty_images_array() {
+        assert!(chapter_has_images(
+            &serde_json::json!({"images": ["00001.jpg"]})
+        ));
+        assert!(!chapter_has_images(&serde_json::json!({"images": []})));
+        assert!(!chapter_has_images(&serde_json::json!({})));
+        assert!(!chapter_has_images(
+            &serde_json::json!({"images": "00001.jpg"})
+        ));
+    }
+
+    #[test]
+    fn read_cache_cleanup_removes_entries_and_missing_directory_resets_stats() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "jm-read-cache-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = TempDir(root);
+        let data_dir = root.0.join("data");
+        let read_dir = root.0.join("jmcomic-cache").join("read");
+        let comic_dir = read_dir.join("123");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::create_dir_all(&comic_dir).unwrap();
+        std::fs::write(comic_dir.join("00001.jpg"), b"image").unwrap();
+        std::fs::write(read_dir.join("loose.tmp"), b"loose").unwrap();
+
+        let stats = || {
+            let db = sled::open(data_dir.join("cache-stats.sled")).unwrap();
+            let summary = db.open_tree("read_cache_summary").unwrap();
+            let comics = db.open_tree("read_cache_comics").unwrap();
+            let summary: ReadCacheStats =
+                serde_json::from_slice(&summary.get("summary").unwrap().unwrap()).unwrap();
+            (
+                summary.total_files,
+                summary.total_bytes,
+                summary.total_comics,
+                comics.len(),
+            )
+        };
+        refresh_read_cache_stats(&read_dir, &data_dir).unwrap();
+        assert_eq!(stats(), (1, 5, 1, 1));
+
+        remove_read_cache_entries(&read_dir).unwrap();
+        assert!(std::fs::read_dir(&read_dir).unwrap().next().is_none());
+        std::fs::remove_dir(&read_dir).unwrap();
+        remove_read_cache_entries(&read_dir).unwrap();
+        refresh_read_cache_stats(&read_dir, &data_dir).unwrap();
+        assert_eq!(stats(), (0, 0, 0, 0));
+    }
+
+    #[test]
     fn http_client_reuses_connection_for_unchanged_proxy() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -2332,14 +2510,16 @@ mod tests {
     }
 }
 
-async fn request_api(
+async fn request_api<T>(
     operation: &str,
     build_request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
     mut session_cookies: Option<&mut HashMap<String, String>>,
-) -> Result<(String, ApiEnvelope, i64), String> {
+    handle_response: impl Fn(&str, ApiEnvelope, i64) -> Result<(T, bool), String>,
+) -> Result<T, String> {
     let token_secret =
         std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
     let mut last_err = None;
+    let mut empty_fallback = None;
 
     for pass in 0..2 {
         let mut client = http_client()?;
@@ -2451,10 +2631,17 @@ async fn request_api(
                 }
             };
 
+            let (response, accepted) = handle_response(base, env, ts)?;
+            if !accepted {
+                empty_fallback.get_or_insert(response);
+                logl!("[tauri][api] {operation} base={base} returned an empty chapter");
+                continue;
+            }
+
             if let (Some(target), Some(cookies)) = (session_cookies.as_deref_mut(), cookies) {
                 *target = cookies;
             }
-            return Ok((base.clone(), env, ts));
+            return Ok(response);
         }
 
         if pass != 0 || !maybe_refresh_domains_after_all_failed().await {
@@ -2462,7 +2649,10 @@ async fn request_api(
         }
     }
 
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+    empty_fallback.ok_or_else(|| "request failed".to_string())
 }
 
 async fn request_api_json(
@@ -2470,21 +2660,39 @@ async fn request_api_json(
     cookies: &HashMap<String, String>,
     build_request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
 ) -> Result<serde_json::Value, String> {
+    request_api_json_with_validator(operation, cookies, build_request, None).await
+}
+
+async fn request_api_json_with_validator(
+    operation: &str,
+    cookies: &HashMap<String, String>,
+    build_request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+    is_valid: Option<fn(&serde_json::Value) -> bool>,
+) -> Result<serde_json::Value, String> {
     let cookie = cookie_header(cookies);
-    let (base, env, ts) = request_api(
+    request_api(
         operation,
         |client, base| build_request(client, base).header(reqwest::header::COOKIE, cookie.as_str()),
         None,
+        |base, env, ts| {
+            let encrypted = env
+                .data
+                .as_str()
+                .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
+            let decrypted = decode_resp_data(encrypted, ts)?;
+            if is_valid.is_none() {
+                remember_api_base(base);
+            }
+            let json = serde_json::from_str(&decrypted)
+                .map_err(|e| format!("parse decrypted json failed: {e}"))?;
+            let accepted = is_valid.is_none_or(|validate| validate(&json));
+            if is_valid.is_some() && accepted {
+                remember_api_base(base);
+            }
+            Ok((json, accepted))
+        },
     )
-    .await?;
-
-    let encrypted = env
-        .data
-        .as_str()
-        .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-    let decrypted = decode_resp_data(encrypted, ts)?;
-    remember_api_base(&base);
-    serde_json::from_str(&decrypted).map_err(|e| format!("parse decrypted json failed: {e}"))
+    .await
 }
 
 async fn api_get_encrypted(
@@ -2534,6 +2742,27 @@ async fn api_post_encrypted(
     .await
 }
 
+fn enrich_login_cookies(
+    cookies: &mut HashMap<String, String>,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
+    cookies.retain(|name, value| !name.eq_ignore_ascii_case("AVS") || !value.trim().is_empty());
+    if !cookies.keys().any(|name| name.eq_ignore_ascii_case("AVS")) {
+        if let Some(session) = payload
+            .get("s")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            cookies.insert("AVS".to_string(), session.to_string());
+        }
+    }
+    if !cookies.values().any(|value| !value.trim().is_empty()) {
+        return Err("login succeeded without session cookies".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn login(username: String, password: String) -> Result<LoginResult, String> {
     let mut cookies = HashMap::new();
@@ -2548,6 +2777,7 @@ async fn login(username: String, password: String) -> Result<LoginResult, String
                 ])
         },
         Some(&mut cookies),
+        |base, env, ts| Ok(((base.to_string(), env, ts), true)),
     )
     .await?;
 
@@ -2556,8 +2786,11 @@ async fn login(username: String, password: String) -> Result<LoginResult, String
         .as_str()
         .ok_or_else(|| "missing response data".to_string())?;
     let decrypted = decode_resp_data(data_b64, ts)?;
-    let user: ApiUserInfo =
+    let payload =
         serde_json::from_str(&decrypted).map_err(|e| format!("parse user data failed: {e}"))?;
+    enrich_login_cookies(&mut cookies, &payload)?;
+    let user: ApiUserInfo =
+        serde_json::from_value(payload).map_err(|e| format!("parse user data failed: {e}"))?;
 
     remember_api_base(&base);
     if let Ok(mut cfg) = config_state().lock() {
@@ -2771,23 +3004,47 @@ fn api_read_cache_refresh(app: tauri::AppHandle) -> Result<(), String> {
     update_read_cache_stats(app)
 }
 
-#[tauri::command]
-fn api_read_cache_cleanup(_app: tauri::AppHandle) -> Result<ReadCacheStats, String> {
-    let base = resolve_data_dir()?;
-    let read_dir = base.join("read");
-    if !read_dir.exists() {
-        return Ok(ReadCacheStats::default());
-    }
-
-    for entry in std::fs::read_dir(&read_dir).map_err(|e| format!("read dir failed: {e}"))? {
-        let path = match entry { Ok(e) => e.path(), Err(_) => continue };
-        if !path.is_dir() {
-            continue;
+fn remove_read_cache_entries(read_dir: &std::path::Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(read_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "read cache directory {} failed: {e}",
+                read_dir.display()
+            ))
         }
-        let _ = std::fs::remove_dir_all(&path);
+    };
+    let mut first_error = None;
+    for entry in entries {
+        let removed = entry
+            .map_err(|e| format!("read cache entry in {} failed: {e}", read_dir.display()))
+            .and_then(|entry| {
+                let path = entry.path();
+                let result = entry.file_type().and_then(|kind| {
+                    if kind.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    }
+                });
+                result.map_err(|e| format!("remove cache entry {} failed: {e}", path.display()))
+            });
+        if let Err(e) = removed {
+            first_error.get_or_insert(e);
+        }
     }
+    first_error.map_or(Ok(()), Err)
+}
 
-    update_read_cache_stats(_app)?;
+#[tauri::command]
+fn api_read_cache_cleanup(app: tauri::AppHandle) -> Result<ReadCacheStats, String> {
+    let base = resolve_read_cache_dir(&app)?;
+    let read_dir = base.join("read");
+    let cleanup = remove_read_cache_entries(&read_dir);
+    let stats = update_read_cache_stats(app);
+    cleanup?;
+    stats?;
     api_read_cache_stats()
 }
 
@@ -3199,18 +3456,30 @@ async fn api_album(
     Ok(album)
 }
 
+fn chapter_has_images(chapter: &serde_json::Value) -> bool {
+    chapter
+        .get("images")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|images| !images.is_empty())
+}
+
 #[tauri::command]
 async fn api_chapter(
     id: String,
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    request_api_json("chapter", &cookies, |client, base| {
-        client.get(format!(
-            "{}/chapter/?comicName=&skip=&id={}",
-            base.trim_end_matches('/'),
-            id
-        ))
-    })
+    request_api_json_with_validator(
+        "chapter",
+        &cookies,
+        |client, base| {
+            client.get(format!(
+                "{}/chapter/?comicName=&skip=&id={}",
+                base.trim_end_matches('/'),
+                id
+            ))
+        },
+        Some(chapter_has_images),
+    )
     .await
 }
 
@@ -3615,17 +3884,15 @@ async fn api_image_descramble_file(
     );
 
     let token = read_key.as_deref().map(|k| registry.token_for(k));
-    if let Some(t) = &token {
-        if t.load(Ordering::Relaxed) {
-            logd!(
-                "[tauri][imgfile] cancelled(before) url={:?} num={} read_key={:?} cost_ms={}",
-                url,
-                num,
-                read_key,
-                started.elapsed().as_millis()
-            );
-            return Err("cancelled".to_string());
-        }
+    if token.as_ref().is_some_and(CancelToken::is_cancelled) {
+        logd!(
+            "[tauri][imgfile] cancelled(before) url={:?} num={} read_key={:?} cost_ms={}",
+            url,
+            num,
+            read_key,
+            started.elapsed().as_millis()
+        );
+        return Err("cancelled".to_string());
     }
 
     let base_dir = resolve_read_cache_dir(&app)?;
@@ -3660,25 +3927,15 @@ async fn api_image_descramble_file(
     }
 
     let client = http_client()?;
-    let resp = client
-        .get(&url)
-        .header("accept-encoding", "identity")
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-
-    if let Some(t) = &token {
-        if t.load(Ordering::Relaxed) {
-            logd!(
-                "[tauri][imgfile] cancelled(after_http) url={:?} num={} read_key={:?} cost_ms={}",
-                url,
-                num,
-                read_key,
-                started.elapsed().as_millis()
-            );
-            return Err("cancelled".to_string());
-        }
-    }
+    let resp = run_with_cancel(
+        token.as_ref(),
+        client
+            .get(&url)
+            .header("accept-encoding", "identity")
+            .send(),
+    )
+    .await?
+    .map_err(|e| format!("request failed: {e}"))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -3691,25 +3948,15 @@ async fn api_image_descramble_file(
         return Err(format!("image http error: {status}"));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
+    let bytes = run_with_cancel(token.as_ref(), resp.bytes())
+        .await?
         .map_err(|e| format!("read image failed: {e}"))?;
 
-    if let Some(t) = &token {
-        if t.load(Ordering::Relaxed) {
-            logd!(
-                "[tauri][imgfile] cancelled(after_body) url={:?} num={} read_key={:?} cost_ms={}",
-                url,
-                num,
-                read_key,
-                started.elapsed().as_millis()
-            );
-            return Err("cancelled".to_string());
-        }
+    if token.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err("cancelled".to_string());
     }
-
-    let (out, fmt) = match descramble_image_bytes_with_cancel(&bytes, num, token.as_deref()) {
+    let cancel_flag = token.as_ref().map(|token| token.flag.as_ref());
+    let (out, fmt) = match descramble_image_bytes_with_cancel(&bytes, num, cancel_flag) {
         Ok(v) => v,
         Err(e) if e == "cancelled" => {
             logd!(
@@ -3995,7 +4242,7 @@ async fn api_export_album(
     }
 
     let token = registry.token_for(&export_key);
-    let cancelled = || token.load(Ordering::Relaxed);
+    let cancelled = || token.is_cancelled();
 
     let root = if dest.trim().is_empty() {
         resolve_export_staging_dir(&app)?

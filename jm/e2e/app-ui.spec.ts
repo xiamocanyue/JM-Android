@@ -83,6 +83,15 @@ test("search input stays editable during IME composition and returns results", a
 
 test("desktop reader keeps the navigation visible and Escape closes display controls", async ({ page }) => {
   await installTauriMock(page);
+  await page.goto("/#/home/home");
+  await page.evaluate(() => {
+    const internals = (window as any).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    internals.invoke = async (cmd: string, args: unknown) => {
+      const result = await invoke(cmd, args);
+      return cmd === "api_image_descramble_file" ? new Promise(() => {}) : result;
+    };
+  });
 
   await page.goto("/#/reading/123/456?ct=Desktop%20Reader");
 
@@ -99,14 +108,15 @@ test("desktop reader keeps the navigation visible and Escape closes display cont
   await expect(display).toBeFocused();
   await expect(dock).toBeVisible();
 
+  const readKeys = (cmd: string) => page.evaluate((command) => {
+    const calls = (window as any).__mockInvokeCalls as Array<{ cmd: string; args?: { readKey?: string } }>;
+    return calls.filter((call) => call.cmd === command).map((call) => call.args?.readKey);
+  }, cmd);
+  await expect.poll(() => readKeys("api_image_descramble_file")).toEqual([expect.stringContaining(":p0:")]);
+
   await page.keyboard.press("Backspace");
   await expect(page).toHaveURL(/\/#\/detail\/123$/);
-
-  const cancelCalls = await page.evaluate(() => {
-    const calls = (window as any).__mockInvokeCalls as Array<{ cmd: string; args: any }>;
-    return calls.filter((x) => x.cmd === "api_read_cancel").length;
-  });
-  expect(cancelCalls).toBeGreaterThan(0);
+  await expect.poll(() => readKeys("api_read_cancel")).toEqual(await readKeys("api_image_descramble_file"));
 });
 
 test("desktop reader arrow keys navigate chapters", async ({ page }) => {
@@ -505,11 +515,14 @@ test("未收藏的本子可以收藏到指定收藏夹", async ({ page }) => {
 
 test("已收藏的本子可以在收藏夹之间移动，也能取消收藏", async ({ page }) => {
   await installTauriMock(page, {
-    albumIsFavorite: true,
+    albumIsFavorite: false,
+    favorites: [{ aid: "12345", title: "已收藏漫画", author: "A", coverUrl: "", addedAt: 1, updatedAt: 1 }],
     favoriteFolders: [{ id: "7", name: "稍后再看" }],
   });
 
-  await page.goto("/#/detail/12345");
+  await page.goto("/#/home/favorites");
+  await page.getByText("已收藏漫画", { exact: true }).click();
+  await expect(page).toHaveURL(/\/#\/detail\/12345$/);
 
   const openButton = page.getByRole("button", { name: "已收藏 · 移动", exact: true });
   await expect(openButton).toBeVisible();
@@ -532,6 +545,14 @@ test("已收藏的本子可以在收藏夹之间移动，也能取消收藏", as
     )
     // 已经收藏过，所以只移动、不重复 toggle
     .toEqual({ toggles: 0, movedTo: ["7"] });
+
+  await expect(page.getByText("移动到收藏夹", { exact: true })).toHaveCount(0);
+  await openButton.click();
+  await page.getByRole("button", { name: "取消收藏", exact: true }).click();
+  await expect(page.getByRole("button", { name: "收藏", exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__mockInvokeCalls.filter((call: { cmd: string }) => call.cmd === "api_favorite_toggle").length,
+  )).toBe(1);
 });
 
 test("收藏列表的封面显示已缓存角标", async ({ page }) => {

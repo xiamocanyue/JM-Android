@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { isAuthExpiredError } from "../auth/errors";
+import { isAuthExpiredError, requestErrorText } from "../auth/errors";
 
 export type AlbumEntry = {
   aid: string;
@@ -91,7 +91,7 @@ const emptyFeed: AlbumFeedSnapshot = {
 
 export function useAlbumFeed(
   fetchPage: (page: number) => Promise<AlbumFeedPage>,
-  onAuthExpired: () => void,
+  onAuthExpired: () => void | Promise<boolean>,
   initial?: AlbumFeedSnapshot,
   options?: { maxPagesPerFill?: number },
 ) {
@@ -118,9 +118,20 @@ export function useAlbumFeed(
     const buffer = [...next.buffer];
     const seen = new Set(buffer.map((item) => item.aid));
     let pagesFetched = 0;
+    let retriedAuth = false;
     try {
       while (next.hasMore && buffer.length < limit && pagesFetched < maxPagesPerFill) {
-        const page = await fetchPage(next.nextPage);
+        let page: AlbumFeedPage;
+        try {
+          page = await fetchPage(next.nextPage);
+        } catch (error) {
+          if (!isAuthExpiredError(error) || retriedAuth || activeRequest.current !== request) throw error;
+          retriedAuth = true;
+          const refreshed = await onAuthExpired();
+          if (activeRequest.current !== request) return;
+          if (refreshed !== true) throw error;
+          page = await fetchPage(next.nextPage);
+        }
         if (activeRequest.current !== request) return;
         pagesFetched += 1;
         const pageKey = page.pageKey ?? page.items.map((item) => item.aid).join(",");
@@ -148,11 +159,7 @@ export function useAlbumFeed(
     } catch (error) {
       if (activeRequest.current !== request) return;
       if (!reset && pagesFetched === 0) update(next);
-      if (isAuthExpiredError(error)) {
-        onAuthExpired();
-        return;
-      }
-      setFailure({ text: error instanceof Error ? error.message : String(error), reset: reset && pagesFetched === 0 });
+      setFailure({ text: requestErrorText(error), reset: reset && pagesFetched === 0 });
     } finally {
       if (activeRequest.current === request) {
         activeRequest.current = null;

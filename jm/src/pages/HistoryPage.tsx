@@ -1,8 +1,8 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import useSWR from "swr";
 
-import type { Session } from "../auth/session";
-import { isAuthExpiredError } from "../auth/errors";
+import { loadSession, type Session } from "../auth/session";
+import { requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import AlbumFeedFooter from "../components/AlbumFeedFooter";
 import AlbumFeedSkeleton from "../components/AlbumFeedSkeleton";
 import BackToTopButton from "../components/BackToTopButton";
@@ -39,7 +39,7 @@ async function loadNativeProgress(): Promise<NativeProgress> {
 
 type HistoryPageProps = {
   session: Session;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
   onOpenComic: (aid: string) => void;
   onOpenReader: (
     aid: string,
@@ -64,7 +64,9 @@ function HistoryFeed(props: HistoryPageProps & { sessionUid: string }) {
   const [position] = useState(() => historySnapshot?.sessionUid === sessionUid ? historySnapshot : undefined);
   const fetchPage = useCallback(async (page: number) => {
     const { invoke } = await import("@tauri-apps/api/core");
-    return parseAlbumPage(await invoke("api_history", { page: String(page), cookies: cookiesRef.current }), "记录");
+    return parseAlbumPage(await invoke("api_history", {
+      page: String(page), cookies: loadSession()?.cookies ?? cookiesRef.current,
+    }), "记录");
   }, []);
   const { feed, busy, failure, refresh, loadMore, retry } = useAlbumFeed(fetchPage, props.onAuthExpired, position?.feed);
   const { data: nativeProgress, isLoading: loadingLocal, isValidating: refreshingLocal, mutate: refreshLocal } = useSWR(
@@ -166,10 +168,10 @@ function HistoryFeed(props: HistoryPageProps & { sessionUid: string }) {
   const openReaderFromAid = async (aid: string, progress: ReadProgress | undefined) => {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const raw = await invoke<any>("api_album", {
+      const raw = await retryAfterAuthRefresh(() => invoke<any>("api_album", {
         id: aid,
-        cookies: cookiesRef.current,
-      });
+        cookies: loadSession()?.cookies ?? cookiesRef.current,
+      }), props.onAuthExpired);
       const series = Array.isArray(raw?.series) ? raw.series : [];
       const chapters =
         series.length > 0
@@ -194,12 +196,7 @@ function HistoryFeed(props: HistoryPageProps & { sessionUid: string }) {
       rememberPosition();
       props.onOpenReader(aid, chapterId, chapterTitle, chapters, startPage);
     } catch (e) {
-      if (isAuthExpiredError(e)) {
-        props.onAuthExpired();
-        return;
-      }
-      const msg = e instanceof Error ? e.message : String(e);
-      showToast({ ok: false, text: `读取漫画信息失败：${msg}` });
+      showToast({ ok: false, text: `读取漫画信息失败：${requestErrorText(e)}` });
     }
   };
 

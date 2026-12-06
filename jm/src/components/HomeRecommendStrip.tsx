@@ -6,7 +6,7 @@ import CoverImage from "./CoverImage";
 const REFRESH_BUTTON = "h-8 shrink-0 rounded-pill border border-zinc-200 bg-surface px-3 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-60";
 
 export default function HomeRecommendStrip({
-  visible, items, loading, refreshing, errorText, emptyReason, onRefresh, onOpenComic,
+  visible, items, loading, refreshing, errorText, emptyReason, onRefresh, onReLogin, onOpenComic,
 }: {
   visible: boolean;
   items: RecommendedAlbum[];
@@ -15,6 +15,7 @@ export default function HomeRecommendStrip({
   errorText?: string;
   emptyReason?: "no_favorites" | "empty";
   onRefresh: () => void;
+  onReLogin?: () => void;
   onOpenComic: (aid: string) => void;
 }) {
   const stripRef = useRef<HTMLDivElement>(null);
@@ -40,7 +41,12 @@ export default function HomeRecommendStrip({
       </div>
       {items.length > 0 ? (
         <>
-          {errorText ? <p role="status" className="text-xs text-amber-700">刷新失败：{errorText}</p> : null}
+          {errorText ? (
+            <div role="status" className="flex items-center justify-between gap-2 text-xs text-amber-700">
+              <span>{errorText}</span>
+              {onReLogin ? <button type="button" className={REFRESH_BUTTON} onClick={onReLogin}>去登录</button> : null}
+            </div>
+          ) : null}
           <div
             ref={stripRef}
             className="flex snap-x gap-3 overflow-x-auto scroll-smooth pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
@@ -77,7 +83,9 @@ export default function HomeRecommendStrip({
       ) : errorText ? (
         <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-surface px-3 py-2.5 text-xs text-zinc-600">
           <span>{errorText}</span>
-          <button type="button" className={REFRESH_BUTTON} onClick={onRefresh}>重试</button>
+          <button type="button" className={REFRESH_BUTTON} onClick={onReLogin ?? onRefresh}>
+            {onReLogin ? "去登录" : "重试"}
+          </button>
         </div>
       ) : (
         <p className="rounded-xl border border-zinc-200 bg-surface px-3 py-2.5 text-xs text-zinc-500">

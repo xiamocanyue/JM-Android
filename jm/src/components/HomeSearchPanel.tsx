@@ -2,8 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useLocation, useSearchParams } from "react-router-dom";
 import { Loader2, Search } from "lucide-react";
 
-import type { Session } from "../auth/session";
-import { isAuthExpiredError } from "../auth/errors";
+import { loadSession, type Session } from "../auth/session";
+import { requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import AlbumGridCard from "./AlbumGridCard";
 import CoverImage from "./CoverImage";
 import EmptyState from "./EmptyState";
@@ -182,7 +182,7 @@ export type OpenHomeComic = (aid: string, options?: { fromPath: string; replace:
 export default function HomeSearchPanel(props: {
   active: boolean;
   session: Session;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
   onOpenComic: OpenHomeComic;
 }) {
   const adapter = useMemo(createSearchAdapter, []);
@@ -282,13 +282,18 @@ export default function HomeSearchPanel(props: {
     let apiTotal = total;
     let streak = emptyStreak;
     let done = false;
+    let retriedAuth = false;
     try {
       while (merged.length < target && !done) {
-        const result = await adapter.fetchPage({
+        const result = await retryAfterAuthRefresh(() => adapter.fetchPage({
           query: requestQuery,
           sort: requestSort,
           page,
-          cookies: props.session.cookies,
+          cookies: loadSession()?.cookies ?? props.session.cookies,
+        }), async () => {
+          if (retriedAuth || !isCurrentRequest()) return false;
+          retriedAuth = true;
+          return await props.onAuthExpired() && isCurrentRequest();
         });
         if (!isCurrentRequest()) return;
 
@@ -308,11 +313,7 @@ export default function HomeSearchPanel(props: {
       }
     } catch (err) {
       if (!isCurrentRequest()) return;
-      if (isAuthExpiredError(err)) {
-        props.onAuthExpired();
-      } else {
-        setErrorText(err instanceof Error ? err.message : String(err));
-      }
+      setErrorText(requestErrorText(err));
     } finally {
       inFlightRef.current.delete(requestKey);
       if (isCurrentRequest()) {

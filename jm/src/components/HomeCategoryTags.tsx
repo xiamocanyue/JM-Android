@@ -1,8 +1,8 @@
 import { useState } from "react";
 import useSWR from "swr";
 
-import { isAuthExpiredError } from "../auth/errors";
-import type { Session } from "../auth/session";
+import { requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
+import { loadSession, type Session } from "../auth/session";
 import { readJsonStorage, writeJsonStorage } from "../utils/storage";
 
 const CACHE_KEY = "jm_category_cache_v1";
@@ -26,24 +26,24 @@ function normalizeCategories(raw: CategoryData | null) {
 
 export default function HomeCategoryTags({ session, onAuthExpired, onSelect }: {
   session: Session;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
   onSelect: (tag: string) => void;
 }) {
   const [cached] = useState(() => normalizeCategories(readJsonStorage<CategoryData>(CACHE_KEY)));
   const { data, isValidating, error, mutate } = useSWR(
-    ["categories", session.cookies],
-    async ([, cookies]) => {
+    ["categories", String(session.user.uid)],
+    async () => {
       const { invoke } = await import("@tauri-apps/api/core");
-      return normalizeCategories(await invoke<CategoryData>("api_categories", { cookies }));
+      const raw = await retryAfterAuthRefresh(() => invoke<CategoryData>("api_categories", {
+        cookies: loadSession()?.cookies ?? session.cookies,
+      }), onAuthExpired);
+      return normalizeCategories(raw);
     },
     {
       fallbackData: cached,
       revalidateOnFocus: false,
       shouldRetryOnError: false,
       onSuccess: (result) => writeJsonStorage(CACHE_KEY, result),
-      onError: (err) => {
-        if (isAuthExpiredError(err)) onAuthExpired();
-      },
     },
   );
   const blocks = data?.blocks ?? [];
@@ -53,9 +53,9 @@ export default function HomeCategoryTags({ session, onAuthExpired, onSelect }: {
     <section className="space-y-3 rounded-lg border border-zinc-200 bg-surface p-3" aria-label="分类标签">
       <h2 className="text-sm font-semibold text-zinc-900">分类标签</h2>
       {!blocks.length && isValidating ? <div className="text-xs text-zinc-500">正在加载标签…</div> : null}
-      {!blocks.length && error && !isValidating && !isAuthExpiredError(error) ? (
+      {!blocks.length && error && !isValidating ? (
         <button type="button" className="text-xs text-zinc-600 underline" onClick={() => void mutate()}>
-          标签加载失败，重试
+          {requestErrorText(error)} · 重试
         </button>
       ) : null}
       {blocks.map(({ title, content }) => (

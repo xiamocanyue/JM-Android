@@ -12,7 +12,10 @@
  *   4. what the work is called and how its cover is found.
  */
 import { getImgBase } from "../config/endpoints";
+import { isAuthExpiredError } from "../auth/errors";
+import { loadSession } from "../auth/session";
 import type { Session } from "../auth/session";
+import { toNavigationId } from "../reading/navigation";
 
 export type ReadImage = {
   /** Source-native identity for the image (the file name). */
@@ -24,6 +27,8 @@ export type ReadImage = {
 };
 
 export type SegmentLoad = {
+  /** Source chapter used for image URLs and descrambling when an alias was requested. */
+  chapterId?: string;
   /** Images of this segment, already ordered and URL-resolved. */
   images: ReadImage[];
   /** Raw source payload, used by the reader to tell "empty" from "loading". */
@@ -73,6 +78,7 @@ export type ReadingAdapter = {
 };
 
 type Cookies = Session["cookies"];
+type ReadingContext = { cookies: Cookies } | { getCookies: () => Cookies };
 
 // ---------------------------------------------------------------- JM helpers
 
@@ -112,8 +118,15 @@ type JmOfflineChapterMeta = {
 };
 
 type JmOfflineCacheMeta = {
+  album?: JmAlbum | null;
   chapters?: Record<string, JmOfflineChapterMeta>;
 };
+
+type JmAlbum = { series?: { id?: unknown }[] };
+
+function firstChapterId(album: JmAlbum | null | undefined): string {
+  return toNavigationId(album?.series?.[0]?.id);
+}
 
 /** Orders the chapter's file names and turns them into reader images. */
 function buildJmImages(raw: unknown, chapterId: string): ReadImage[] {
@@ -141,52 +154,78 @@ const JM_DEFAULT_SCRAMBLE_ID = 220980;
 
 // --------------------------------------------------------------- JM adapter
 
-export function createJmReadingAdapter(ctx: { cookies: Cookies }): ReadingAdapter {
+export function createJmReadingAdapter(ctx: ReadingContext): ReadingAdapter {
+  const getCookies = () =>
+    loadSession()?.cookies ?? ("getCookies" in ctx ? ctx.getCookies() : ctx.cookies);
+
   return {
     id: "jm",
 
     async loadSegment({ aid, chapterId }) {
       const { invoke } = await import("@tauri-apps/api/core");
-      let raw: unknown;
-      let scrambleId: number;
-      try {
-        const [chapterRaw, scramble] = await Promise.all([
-          invoke<unknown>("api_chapter", { id: chapterId, cookies: ctx.cookies }),
-          invoke<number>("api_chapter_scramble_id", { id: chapterId }).catch(
+      const fetchChapter = async (id: string) => {
+        const [raw, scrambleId] = await Promise.all([
+          invoke<unknown>("api_chapter", { id, cookies: getCookies() }),
+          invoke<number>("api_chapter_scramble_id", { id }).catch(
             () => JM_DEFAULT_SCRAMBLE_ID,
           ),
         ]);
-        raw = chapterRaw;
-        scrambleId = scramble;
-        // Remember the segment so a later offline open has something to replay.
-        void invoke("api_read_offline_cache_upsert_chapter", {
-          aid,
-          chapterId,
-          chapter: chapterRaw,
-          scrambleId: scramble,
-          segmentNums: [],
-        }).catch(() => {
-          // offline metadata is best effort
-        });
-      } catch (e) {
-        const cached = await invoke<JmOfflineCacheMeta | null>(
-          "api_read_offline_cache_get",
-          { aid },
-        ).catch(() => null);
-        const cachedChapter = cached?.chapters?.[chapterId];
-        if (!cachedChapter?.chapter) throw e;
-        raw = cachedChapter.chapter;
-        scrambleId = cachedChapter.scrambleId ?? JM_DEFAULT_SCRAMBLE_ID;
+        return { chapterId: id, raw, scrambleId, images: buildJmImages(raw, id), segmentNums: null };
+      };
+
+      let online: SegmentLoad | undefined;
+      let loadError: unknown;
+      let resolvedId = chapterId;
+      try {
+        online = await fetchChapter(chapterId);
+        if (!online.images.length && chapterId === aid) {
+          const album = await invoke<JmAlbum>("api_album", { id: aid, cookies: getCookies() });
+          const firstId = firstChapterId(album);
+          if (firstId && firstId !== chapterId) {
+            resolvedId = firstId;
+            online = await fetchChapter(firstId);
+          }
+        }
+        if (online.images.length) {
+          void invoke("api_read_offline_cache_upsert_chapter", {
+            aid,
+            chapterId: resolvedId,
+            chapter: online.raw,
+            scrambleId: online.scrambleId,
+            segmentNums: [],
+          }).catch(() => {});
+          return online;
+        }
+      } catch (error) {
+        loadError = error;
+      }
+
+      const cached = await invoke<JmOfflineCacheMeta | null>(
+        "api_read_offline_cache_get",
+        { aid },
+      ).catch(() => null);
+      const chapters = cached?.chapters ?? {};
+      const candidates = new Set([resolvedId, chapterId]);
+      if (chapterId === aid) {
+        const firstId = firstChapterId(cached?.album);
+        if (firstId) candidates.add(firstId);
+        // An album-only link may have no chapter ID beyond the cache entries.
+        for (const id of Object.keys(chapters)) candidates.add(id);
+      }
+      for (const id of candidates) {
+        const entry = chapters[id];
+        const images = buildJmImages(entry?.chapter, id);
+        if (!entry || !images.length) continue;
         return {
-          images: buildJmImages(raw, chapterId),
-          raw,
-          scrambleId,
-          segmentNums: cachedChapter.segmentNums?.length
-            ? cachedChapter.segmentNums
-            : null,
+          chapterId: id,
+          images,
+          raw: entry.chapter,
+          scrambleId: entry.scrambleId ?? JM_DEFAULT_SCRAMBLE_ID,
+          segmentNums: entry.segmentNums?.length ? entry.segmentNums : null,
         };
       }
-      return { images: buildJmImages(raw, chapterId), raw, scrambleId, segmentNums: null };
+      if (online && !isAuthExpiredError(loadError)) return online;
+      throw loadError;
     },
 
     async computeSegmentNums({ aid, chapterId, scrambleId, images, raw }) {
@@ -196,7 +235,7 @@ export function createJmReadingAdapter(ctx: { cookies: Cookies }): ReadingAdapte
         scrambleId,
         pictureNames: images.map((image) => image.pictureName),
       });
-      if (raw) {
+      if (raw && images.length) {
         void invoke("api_read_offline_cache_upsert_chapter", {
           aid,
           chapterId,
@@ -222,7 +261,7 @@ export function createJmReadingAdapter(ctx: { cookies: Cookies }): ReadingAdapte
 
     async loadAlbumMeta({ aid }) {
       const { invoke } = await import("@tauri-apps/api/core");
-      const raw = await invoke<any>("api_album", { id: aid, cookies: ctx.cookies });
+      const raw = await invoke<any>("api_album", { id: aid, cookies: getCookies() });
       return {
         title: typeof raw?.name === "string" ? raw.name : "",
         author: toAuthorText(raw?.author),
@@ -235,6 +274,6 @@ export function createJmReadingAdapter(ctx: { cookies: Cookies }): ReadingAdapte
   };
 }
 
-export function createReadingAdapter(ctx: { cookies: Cookies }): ReadingAdapter {
+export function createReadingAdapter(ctx: ReadingContext): ReadingAdapter {
   return createJmReadingAdapter(ctx);
 }

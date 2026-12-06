@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import useSWR from "swr";
 
-import type { Session } from "../auth/session";
-import { isAuthExpiredError } from "../auth/errors";
+import { loadSession, type Session } from "../auth/session";
+import { isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import CoverImage from "../components/CoverImage";
 import EmptyState from "../components/EmptyState";
 import ListViewToggle from "../components/ListViewToggle";
@@ -64,7 +64,7 @@ const SORT_OPTIONS: Array<{ label: string; value: string }> = [
 
 export default function CategoryRankPage(props: {
   session: Session;
-  onAuthExpired: () => void;
+  onAuthExpired: () => Promise<boolean>;
   onOpenComic: (aid: string) => void;
   onOpenSearch: (query: string) => void;
 }) {
@@ -102,10 +102,12 @@ export default function CategoryRankPage(props: {
     isValidating: categoryValidating,
     mutate: mutateCategories,
   } = useSWR(
-    ["categories", props.session.cookies],
-    async ([, cookies]) => {
+    ["categories", String(props.session.user.uid)],
+    async () => {
       const { invoke } = await import("@tauri-apps/api/core");
-      const raw = await invoke<any>("api_categories", { cookies });
+      const raw = await retryAfterAuthRefresh(() => invoke<any>("api_categories", {
+        cookies: loadSession()?.cookies ?? props.session.cookies,
+      }), props.onAuthExpired);
       const list = Array.isArray(raw?.categories) ? raw.categories : [];
       const blockList = Array.isArray(raw?.blocks) ? raw.blocks : [];
       const normalizedBlocks: CategoryBlock[] = [];
@@ -121,11 +123,7 @@ export default function CategoryRankPage(props: {
     {
       fallbackData: loadCategoryCache() ?? { categories: [], blocks: [] },
       revalidateOnFocus: false,
-      onError: (err) => {
-        if (isAuthExpiredError(err)) {
-          props.onAuthExpired();
-        }
-      },
+      shouldRetryOnError: (error) => !isAuthExpiredError(error),
       onSuccess: (data) => {
         const cached = loadCategoryCache();
         if (!cached || !sameCategoryCache(cached, data)) {
@@ -137,12 +135,7 @@ export default function CategoryRankPage(props: {
 
   const categories = categoryData?.categories ?? [];
   const blocks = categoryData?.blocks ?? [];
-  const categoryErrorText =
-    categoryError && !isAuthExpiredError(categoryError)
-      ? categoryError instanceof Error
-        ? categoryError.message
-        : String(categoryError)
-      : "";
+  const categoryErrorText = categoryError ? requestErrorText(categoryError) : "";
 
   const activeCategory = tabIndex > 0 ? categories[tabIndex - 1] : null;
 
@@ -186,7 +179,7 @@ export default function CategoryRankPage(props: {
 
   const searchKey =
     tabIndex > 0 && activeCategory?.slug
-      ? ["category_search", activeCategory.slug, sortKey, page, props.session.cookies]
+      ? ["category_search", activeCategory.slug, sortKey, page, String(props.session.user.uid)]
       : null;
   const categoryKey = activeCategory?.slug ?? "";
   const pageSizeKey = `${categoryKey}:${sortKey}`;
@@ -199,14 +192,14 @@ export default function CategoryRankPage(props: {
     mutate: mutateSearch,
   } = useSWR(
     searchKey,
-    async ([, category, sort, pageValue, cookies]) => {
+    async ([, category, sort, pageValue]) => {
       const { invoke } = await import("@tauri-apps/api/core");
-      const data = await invoke<any>("api_category_search", {
+      const data = await retryAfterAuthRefresh(() => invoke<any>("api_category_search", {
         category: String(category ?? ""),
         page: String(pageValue),
         sort,
-        cookies,
-      });
+        cookies: loadSession()?.cookies ?? props.session.cookies,
+      }), props.onAuthExpired);
       return {
         data,
         requestKey: `${String(category ?? "")}:${String(sort ?? "")}:${String(pageValue ?? "")}`,
@@ -216,11 +209,7 @@ export default function CategoryRankPage(props: {
     {
       keepPreviousData: true,
       revalidateOnFocus: false,
-      onError: (err) => {
-        if (isAuthExpiredError(err)) {
-          props.onAuthExpired();
-        }
-      },
+      shouldRetryOnError: (error) => !isAuthExpiredError(error),
     },
   );
 
@@ -238,12 +227,7 @@ export default function CategoryRankPage(props: {
   }, [searchResponse]);
 
   const currentResponse = searchResponse?.requestKey === requestKey ? searchResponse.data : null;
-  const searchErrorText =
-    searchError && !isAuthExpiredError(searchError)
-      ? searchError instanceof Error
-        ? searchError.message
-        : String(searchError)
-      : "";
+  const searchErrorText = searchError ? requestErrorText(searchError) : "";
   const searchLoading =
     tabIndex > 0 && !searchError && (!currentResponse || searchValidating);
 

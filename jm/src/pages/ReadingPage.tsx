@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, Info, RefreshCw } from "lucide-react";
+import { retryAfterAuthRefresh } from "../auth/errors";
 import type { Session } from "../auth/session";
 import { getImgBase } from "../config/endpoints";
 import Loading from "../components/Loading";
@@ -10,6 +11,7 @@ import { upsertReadProgress } from "../reading/progress";
 import type { ReadProgress } from "../reading/progress";
 import { formatChapterTitle, toNavigationId } from "../reading/navigation";
 import type { ChapterNavItem } from "../reading/navigation";
+import { buildBidirectionalOrder, selectPreemptions } from "../reading/schedulerOrder";
 import { createReadingAdapter } from "../sources/readingAdapter";
 import type { ReadImage, ReadingAdapter } from "../sources/readingAdapter";
 import {
@@ -47,6 +49,7 @@ type Ref<T> = { current: T };
 
 type NightFilter = { brightness: number; warmth: number };
 type JumpToPage = (page: number) => void;
+type RegisterReadCancel = (chapterId: string, cancel: (() => void) | null) => void;
 
 /**
  * Height of a page that has not been measured yet, used to size the virtual
@@ -66,8 +69,9 @@ type ReadingSchedulerProps = {
   aid: string;
   chapterId: string;
   adapter: ReadingAdapter;
-  startPage?: number;
   currentPage: number;
+  focusPageRef: Ref<number>;
+  jumpPumpRef: Ref<(() => void) | null>;
   visibleStart: number;
   visibleEnd: number;
   images: ReadImage[];
@@ -75,13 +79,11 @@ type ReadingSchedulerProps = {
   processedRef: Ref<ProcessedMap>;
   setProcessed: Dispatch<SetStateAction<ProcessedMap>>;
   objectUrlsByIndex: Ref<Map<number, string>>;
-  readKeyRef: Ref<string>;
-  genRef: Ref<number>;
   leavingRef: Ref<boolean>;
   maxConcurrencyRef: Ref<number>;
   requestToken: number;
-  resetToken: number;
   onInflightChange: (pages: number[], count: number) => void;
+  onRegisterReadCancel: RegisterReadCancel;
 };
 
 const ReadingLoadInfo = memo(function ReadingLoadInfo(props: {
@@ -165,36 +167,17 @@ const ReadingLoadInfo = memo(function ReadingLoadInfo(props: {
 });
 
 const ReadingScheduler = memo(function ReadingScheduler(props: ReadingSchedulerProps) {
-  const inFlight = useRef<Set<number>>(new Set());
+  const inFlightKeys = useRef(new Map<number, string>());
+  const readKeyRef = useRef<string | null>(null);
+  const taskSeqRef = useRef(0);
   const pumpScheduled = useRef<number | null>(null);
-  const pumpFnRef = useRef<(() => void) | null>(null);
-  const imagesRef = useRef<ReadImage[]>(props.images);
-  const segmentNumsRef = useRef<number[] | null>(props.segmentNums);
+  const pumpFnRef = useRef<((focusJump?: boolean) => void) | null>(null);
   const rampLimitRef = useRef(1);
   const additiveCounterRef = useRef(0);
 
-  useEffect(() => {
-    imagesRef.current = props.images;
-  }, [props.images]);
-
-  useEffect(() => {
-    segmentNumsRef.current = props.segmentNums;
-  }, [props.segmentNums]);
-
   const emitInflight = useCallback(() => {
-    const total = imagesRef.current.length;
-    const count = inFlight.current.size;
-    if (total === 0 || count === 0) {
-      props.onInflightChange([], count);
-      return;
-    }
-    const pages: number[] = [];
-    inFlight.current.forEach((idx) => {
-      if (idx < 0 || idx >= total) return;
-      pages.push(idx + 1);
-    });
-    pages.sort((a, b) => a - b);
-    props.onInflightChange(pages, count);
+    const pages = Array.from(inFlightKeys.current.keys(), (idx) => idx + 1).sort((a, b) => a - b);
+    props.onInflightChange(pages, pages.length);
   }, [props.onInflightChange]);
 
   const clearPump = useCallback(() => {
@@ -204,26 +187,30 @@ const ReadingScheduler = memo(function ReadingScheduler(props: ReadingSchedulerP
     }
   }, []);
 
-  useEffect(() => {
-    inFlight.current.clear();
+  const cancelTask = useCallback((idx: number) => {
+    const taskKey = inFlightKeys.current.get(idx);
+    if (taskKey === undefined) return;
+    inFlightKeys.current.delete(idx);
+    void invoke("api_read_cancel", { readKey: taskKey }).catch(() => {});
+  }, []);
+
+  const cancelPending = useCallback(() => {
     clearPump();
-    imagesRef.current = [];
-    segmentNumsRef.current = null;
-    rampLimitRef.current = 1;
-    additiveCounterRef.current = 0;
-    emitInflight();
-  }, [props.resetToken, clearPump, emitInflight]);
+    for (const idx of inFlightKeys.current.keys()) cancelTask(idx);
+  }, [cancelTask, clearPump]);
 
-  useEffect(() => {
-    emitInflight();
-  }, [props.segmentNums, props.images.length, emitInflight]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
+    props.onRegisterReadCancel(props.chapterId, cancelPending);
     return () => {
-      clearPump();
-      inFlight.current.clear();
+      cancelPending();
+      props.onRegisterReadCancel(props.chapterId, null);
     };
-  }, [clearPump]);
+  }, [cancelPending, props.chapterId, props.onRegisterReadCancel]);
+
+  useLayoutEffect(() => {
+    emitInflight();
+    return cancelPending;
+  }, [cancelPending, emitInflight, props.images]);
 
   const schedulePump = useCallback(() => {
     if (props.leavingRef.current) return;
@@ -236,24 +223,19 @@ const ReadingScheduler = memo(function ReadingScheduler(props: ReadingSchedulerP
 
   const clampRampLimit = useCallback(() => {
     const configuredMax = Math.max(1, props.maxConcurrencyRef.current);
-    if (rampLimitRef.current > configuredMax) {
-      rampLimitRef.current = configuredMax;
-    }
-    if (rampLimitRef.current < 1) {
-      rampLimitRef.current = 1;
-    }
+    rampLimitRef.current = Math.max(1, Math.min(configuredMax, rampLimitRef.current));
     return configuredMax;
   }, [props.maxConcurrencyRef]);
 
   const increaseRampLimit = useCallback(() => {
     const configuredMax = clampRampLimit();
     const prev = rampLimitRef.current;
-    if (prev >= configuredMax) return false;
+    if (prev >= configuredMax) return;
     const threshold = Math.min(configuredMax, 4);
     if (prev < threshold) {
       rampLimitRef.current = Math.min(configuredMax, Math.max(1, prev * 2));
       additiveCounterRef.current = 0;
-      return rampLimitRef.current !== prev;
+      return;
     }
 
     additiveCounterRef.current += 1;
@@ -261,7 +243,6 @@ const ReadingScheduler = memo(function ReadingScheduler(props: ReadingSchedulerP
       rampLimitRef.current = Math.min(configuredMax, prev + 1);
       additiveCounterRef.current = 0;
     }
-    return rampLimitRef.current !== prev;
   }, [clampRampLimit]);
 
   const decreaseRampLimit = useCallback(() => {
@@ -269,76 +250,43 @@ const ReadingScheduler = memo(function ReadingScheduler(props: ReadingSchedulerP
     const prev = rampLimitRef.current;
     rampLimitRef.current = Math.max(1, Math.min(configuredMax, Math.floor(prev / 2)));
     additiveCounterRef.current = 0;
-    return rampLimitRef.current !== prev;
   }, [clampRampLimit]);
 
-  const pump = useCallback(async () => {
+  const pump = useCallback((focusJump = false) => {
     if (props.leavingRef.current) return;
-    const configuredMax = clampRampLimit();
-    const maxConcurrency = Math.max(1, Math.min(configuredMax, rampLimitRef.current));
+    clampRampLimit();
+    const maxConcurrency = rampLimitRef.current;
+    const total = props.images.length;
+    const segmentNums = props.segmentNums;
+    if (!total || segmentNums?.length !== total) return;
 
-    const currentSegs = segmentNumsRef.current;
-    const currentImages = imagesRef.current;
-    if (!currentSegs?.length || currentImages.length === 0) return;
-    if (currentSegs.length !== currentImages.length) return;
-    if (inFlight.current.size >= maxConcurrency) return;
-
-    const total = currentImages.length;
-    let page = props.currentPage;
-    if (page <= 1 && (props.startPage ?? 1) > 1) {
-      page = props.startPage ?? 1;
-    }
-    page = Math.min(total, Math.max(1, page));
-    const cur = page - 1;
-
-    const gen = props.genRef.current;
-    const available = maxConcurrency - inFlight.current.size;
-    const startNow: number[] = [];
-    const visibleStart = Math.max(0, Math.min(total, props.visibleStart));
-    const visibleEnd = Math.max(visibleStart, Math.min(total, props.visibleEnd));
-    const consider = (idx: number) => {
-      if (startNow.length >= available) return;
-      if (idx < 0 || idx >= total) return;
+    const order = buildBidirectionalOrder(total, props.focusPageRef.current - 1);
+    const pending = order.filter((idx) => {
       const done = props.processedRef.current[idx];
-      if (done?.url || done?.error) return;
-      if (inFlight.current.has(idx)) return;
-      startNow.push(idx);
-    };
-    for (let i = visibleStart; i < visibleEnd && startNow.length < available; i += 1) {
-      consider(i);
-    }
-    for (let i = cur; i < total && startNow.length < available; i += 1) {
-      consider(i);
-    }
-    for (let i = cur - 1; i >= 0 && startNow.length < available; i -= 1) {
-      consider(i);
-    }
-    if (!startNow.length) return;
+      return !done?.url && !done?.error && !inFlightKeys.current.has(idx);
+    });
+    const preemptions = selectPreemptions(inFlightKeys.current, pending, order[0], maxConcurrency, focusJump);
+    for (const idx of preemptions) cancelTask(idx);
+    const available = Math.max(0, maxConcurrency - inFlightKeys.current.size);
+    const startNow = pending.slice(0, available);
 
     for (const idx of startNow) {
-      inFlight.current.add(idx);
-      emitInflight();
-      (async () => {
-        let needBackoff = false;
-        let shouldRampUp = false;
+      const readKey = (readKeyRef.current ??= makeReadKey(props.aid, props.chapterId));
+      const taskKey = `${readKey}:p${idx}:${++taskSeqRef.current}`;
+      inFlightKeys.current.set(idx, taskKey);
+      const isCurrent = () =>
+        !props.leavingRef.current && inFlightKeys.current.get(idx) === taskKey;
+      void (async () => {
         try {
-          if (props.leavingRef.current) return;
-          const segs = segmentNumsRef.current;
-          const imgs = imagesRef.current;
-          const img = imgs[idx];
-          if (!img) return;
-          const num = Math.max(1, segs?.[idx] ?? 1);
-          const { convertFileSrc } = await import("@tauri-apps/api/core");
           const fileOrUrl = await props.adapter.resolveImage({
             aid: props.aid,
             chapterId: props.chapterId,
-            image: img,
+            image: props.images[idx],
             index: idx,
-            num,
-            readKey: props.readKeyRef.current,
+            num: Math.max(1, segmentNums[idx]),
+            readKey: taskKey,
           });
-          if (props.leavingRef.current) return;
-          if (gen !== props.genRef.current) return;
+          if (!isCurrent()) return;
           const objectUrl = fileOrUrl.startsWith("http")
             ? fileOrUrl
             : convertFileSrc(fileOrUrl, "jmcache");
@@ -351,66 +299,65 @@ const ReadingScheduler = memo(function ReadingScheduler(props: ReadingSchedulerP
             [idx]: { url: objectUrl, retries },
           };
           props.setProcessed((prev) => ({ ...prev, [idx]: { url: objectUrl, retries } }));
-          shouldRampUp = true;
+          increaseRampLimit();
         } catch (e) {
-          if (gen !== props.genRef.current) return;
+          if (!isCurrent()) return;
           const msg = e instanceof Error ? e.message : String(e);
           if (msg === "cancelled") return;
-          needBackoff = true;
           const retries = props.processedRef.current[idx]?.retries ?? 0;
           props.processedRef.current = {
             ...props.processedRef.current,
             [idx]: { error: msg, retries },
           };
           props.setProcessed((prev) => ({ ...prev, [idx]: { error: msg, retries } }));
+          decreaseRampLimit();
         } finally {
-          inFlight.current.delete(idx);
-          emitInflight();
-          if (!props.leavingRef.current && gen === props.genRef.current) {
-            if (needBackoff) {
-              decreaseRampLimit();
-            } else if (shouldRampUp) {
-              increaseRampLimit();
-            }
+          if (inFlightKeys.current.get(idx) === taskKey) {
+            inFlightKeys.current.delete(idx);
+            emitInflight();
+            schedulePump();
           }
-          schedulePump();
         }
       })();
     }
+    if (preemptions.length || startNow.length) emitInflight();
   }, [
+    cancelTask,
     clampRampLimit,
     decreaseRampLimit,
     emitInflight,
     increaseRampLimit,
+    props.adapter,
     props.aid,
-    props.currentPage,
-    props.genRef,
+    props.chapterId,
+    props.focusPageRef,
+    props.images,
     props.leavingRef,
-    props.maxConcurrencyRef,
     props.objectUrlsByIndex,
     props.processedRef,
-    props.readKeyRef,
-    props.visibleEnd,
-    props.visibleStart,
+    props.segmentNums,
     props.setProcessed,
-    props.startPage,
     schedulePump,
   ]);
 
-  useEffect(() => {
-    pumpFnRef.current = () => {
-      void pump();
+  useLayoutEffect(() => {
+    pumpFnRef.current = pump;
+    props.jumpPumpRef.current = () => pump(true);
+    return () => {
+      pumpFnRef.current = null;
+      props.jumpPumpRef.current = null;
     };
-  }, [pump]);
+  }, [props.jumpPumpRef, pump]);
 
   useEffect(() => {
     schedulePump();
   }, [
     schedulePump,
     props.segmentNums,
-    props.images.length,
+    props.images,
     props.currentPage,
-    props.startPage,
+    props.visibleStart,
+    props.visibleEnd,
     props.requestToken,
   ]);
 
@@ -443,7 +390,7 @@ type ReadingImageListProps = {
   inflightSet: Set<number>;
   pageIndexRef: Ref<number | null>;
   onRetry: (index: number) => void;
-  onPageChange: (page: number) => void;
+  onPageChange: (page: number, focusJump?: boolean) => void;
   onWindowChange: (start: number, end: number) => void;
   onActivePage: (page: number, total: number) => void;
   onRegisterPageJump: (chapterId: string, jump: JumpToPage | null) => void;
@@ -454,7 +401,7 @@ const ReadingImageList = memo(function ReadingImageList(props: ReadingImageListP
     listRef,
     windowRange,
     currentPage,
-    setItemBaseHeights,
+    handleMeasured,
     heightPrefix,
     totalHeight,
     isViewportActive,
@@ -472,12 +419,9 @@ const ReadingImageList = memo(function ReadingImageList(props: ReadingImageListP
     overscan: props.overscan,
     chapterMeta: props.chapterMeta,
     pageIndexRef: props.pageIndexRef,
+    onPageChange: props.onPageChange,
     resetKey: props.chapterId,
   });
-
-  useEffect(() => {
-    props.onPageChange(currentPage);
-  }, [currentPage, props.onPageChange]);
 
   useEffect(() => {
     props.onWindowChange(windowRange.start, windowRange.end);
@@ -491,13 +435,6 @@ const ReadingImageList = memo(function ReadingImageList(props: ReadingImageListP
     props.onRegisterPageJump(props.chapterId, jumpToPage);
     return () => props.onRegisterPageJump(props.chapterId, null);
   }, [jumpToPage, props.chapterId, props.onRegisterPageJump]);
-
-  const handleMeasured = useCallback(
-    (index: number, height: number) => {
-      setItemBaseHeights((prev) => (prev[index] === height ? prev : { ...prev, [index]: height }));
-    },
-    [setItemBaseHeights],
-  );
 
   const handleVisible = useCallback((_index: number) => {}, []);
 
@@ -790,12 +727,7 @@ function useInflightTracker() {
     return new Set(inflightPages.map((p) => p - 1));
   }, [inflightPages]);
 
-  const resetInflight = useCallback(() => {
-    setInflightCount(0);
-    setInflightPages([]);
-  }, []);
-
-  return { inflightPages, inflightCount, inflightSet, handleInflightChange, resetInflight };
+  return { inflightPages, inflightCount, inflightSet, handleInflightChange };
 }
 
 function useLoadInfoStats(
@@ -826,10 +758,12 @@ function useChapterLoad(params: {
   chapterId: string;
   adapter: ReadingAdapter;
   showToast: (payload: { ok: boolean; text: string }) => void;
+  onAuthExpired?: () => Promise<boolean>;
 }) {
   const [raw, setRaw] = useState<unknown>(null);
+  const [resolvedChapterId, setResolvedChapterId] = useState(params.chapterId);
   const [images, setImages] = useState<ReadImage[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [scrambleId, setScrambleId] = useState<number | null>(null);
   const [scrambleError, setScrambleError] = useState<string>("");
   const [segmentNums, setSegmentNums] = useState<number[] | null>(null);
@@ -840,13 +774,22 @@ function useChapterLoad(params: {
   const loadChapter = useCallback(async () => {
     const token = ++chapterLoadToken.current;
     setLoading(true);
+    setScrambleError("");
     try {
-      const result = await params.adapter.loadSegment({
+      const request = () => params.adapter.loadSegment({
         aid: params.aid,
         chapterId: params.chapterId,
       });
+      const result = params.onAuthExpired
+        ? await retryAfterAuthRefresh(request, async () => {
+            if (token !== chapterLoadToken.current) return false;
+            const refreshed = await params.onAuthExpired?.();
+            return Boolean(refreshed) && token === chapterLoadToken.current;
+          })
+        : await request();
       if (token !== chapterLoadToken.current) return;
       setRaw(result.raw);
+      setResolvedChapterId(result.chapterId ?? params.chapterId);
       setImages(result.images);
       setScrambleId(result.scrambleId);
       setSegmentNums(result.segmentNums);
@@ -861,7 +804,7 @@ function useChapterLoad(params: {
     } finally {
       if (token === chapterLoadToken.current) setLoading(false);
     }
-  }, [params.adapter, params.aid, params.chapterId, params.showToast]);
+  }, [params.adapter, params.aid, params.chapterId, params.onAuthExpired, params.showToast]);
 
   useEffect(() => {
     setRaw(null);
@@ -873,6 +816,9 @@ function useChapterLoad(params: {
 
   useEffect(() => {
     void loadChapter();
+    return () => {
+      chapterLoadToken.current += 1;
+    };
   }, [loadChapter]);
 
   useEffect(() => {
@@ -883,7 +829,7 @@ function useChapterLoad(params: {
       try {
         const nums = await params.adapter.computeSegmentNums({
           aid: params.aid,
-          chapterId: params.chapterId,
+          chapterId: resolvedChapterId,
           scrambleId,
           images,
           raw,
@@ -903,7 +849,7 @@ function useChapterLoad(params: {
     return () => {
       cancelled = true;
     };
-  }, [images, params.adapter, params.aid, params.chapterId, raw, scrambleId, segmentNums]);
+  }, [images, params.adapter, params.aid, raw, resolvedChapterId, scrambleId, segmentNums]);
 
   return { chapter: raw, images, loading, scrambleId, scrambleError, segmentNums, loadChapter };
 }
@@ -921,6 +867,7 @@ function useReadingWindow(params: {
   overscan: number;
   chapterMeta: ChapterMeta;
   pageIndexRef: Ref<number | null>;
+  onPageChange: (page: number, focusJump?: boolean) => void;
   resetKey: string;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -929,6 +876,7 @@ function useReadingWindow(params: {
     end: 0,
   }));
   const [currentPage, setCurrentPage] = useState(1);
+  const currentPageRef = useRef(currentPage);
   const [isViewportActive, setIsViewportActive] = useState(false);
   const [itemBaseHeights, setItemBaseHeights] = useState<Record<number, number>>({});
   const savePageTimerRef = useRef<number | null>(null);
@@ -941,13 +889,12 @@ function useReadingWindow(params: {
   const pendingPageWriteRef = useRef<(() => void) | null>(null);
   const initialScrollDoneRef = useRef(false);
   const viewportActiveRef = useRef(false);
-  const pageJumpRef = useRef<{ page: number; top: number } | null>(null);
+  const pageJumpRef = useRef<{ page: number; top: number; smooth: boolean } | null>(null);
 
-  const heightPrefix = useMemo(() => {
+  const heightPrefix = useMemo<number[]>(() => {
     const prefix = new Array(params.imagesLength + 1);
     prefix[0] = 0;
-    // Use the first available measurement for the remaining pages so that
-    // finding a differently sized image does not resize every placeholder.
+    // Estimate unmeasured pages using the lowest-index measured page.
     const fallback = Object.values(itemBaseHeights)[0] ?? params.defaultItemHeight;
     for (let i = 0; i < params.imagesLength; i += 1) {
       const base = itemBaseHeights[i] ?? fallback;
@@ -958,6 +905,10 @@ function useReadingWindow(params: {
   }, [itemBaseHeights, params.defaultItemHeight, params.effectiveScale, params.imagesLength, params.itemGap]);
 
   const totalHeight = heightPrefix[params.imagesLength] ?? 0;
+
+  const handleMeasured = useCallback((index: number, height: number) => {
+    setItemBaseHeights((prev) => (prev[index] === height ? prev : { ...prev, [index]: height }));
+  }, []);
 
   const getPageTop = useCallback((page: number) => {
     const offset = heightPrefix[page - 1] ?? 0;
@@ -975,29 +926,68 @@ function useReadingWindow(params: {
     return Math.max(0, Math.min(maxTop, pageTop, lastActiveTop));
   }, [getPageTop, params.imagesLength, params.standalone]);
 
-  const jumpToPage = useCallback((page: number) => {
+  const jumpToPage = useCallback((page: number, initial = false) => {
     if (!params.imagesLength || !listRef.current) return;
-    const target = Math.max(1, Math.min(params.imagesLength, page));
+    const target = Math.max(1, Math.min(params.imagesLength, Math.trunc(page) || 1));
+    const focusJump = Math.abs(target - currentPageRef.current) > 2;
+    const behavior = initial || focusJump ? "instant" : "smooth";
     const top = getPageScrollTop(target);
-    pageJumpRef.current = { page: target, top };
-    window.scrollTo({ top, behavior: "smooth" });
+    const smooth = behavior === "smooth" && Math.abs(window.scrollY - top) > 1;
+    pageJumpRef.current = { page: target, top, smooth };
+    currentPageRef.current = target;
+    setCurrentPage(target);
+    params.onPageChange(target, focusJump);
+    window.scrollTo({ top, behavior });
     // Also recalculate when multiple pages fit at the current scroll position.
     if (Math.abs(window.scrollY - top) < 1) window.dispatchEvent(new Event("scroll"));
-  }, [getPageScrollTop, params.imagesLength]);
+  }, [getPageScrollTop, params.imagesLength, params.onPageChange]);
 
-  useEffect(() => {
+  const previousLayoutRef = useRef({ heightPrefix, itemBaseHeights, resetKey: params.resetKey });
+  useLayoutEffect(() => {
+    const previous = previousLayoutRef.current;
+    previousLayoutRef.current = { heightPrefix, itemBaseHeights, resetKey: params.resetKey };
+    if (
+      previous.itemBaseHeights === itemBaseHeights ||
+      previous.resetKey !== params.resetKey ||
+      previous.heightPrefix.length !== heightPrefix.length ||
+      (!params.standalone && !viewportActiveRef.current) ||
+      window.scrollY <= 0
+    ) return;
+
+    const anchorIndex = currentPageRef.current - 1;
+    // Subtract the full prefix so changes to the fallback height are included.
+    const delta = heightPrefix[anchorIndex] - previous.heightPrefix[anchorIndex];
+    if (!delta) return;
+
+    const jump = pageJumpRef.current;
+    const maxTop = (document.scrollingElement?.scrollHeight ?? 0) - window.innerHeight;
+    const scrollY = window.scrollY;
+    // Shrinking the list can clamp scrollY before we can apply the delta.
+    const atClampedJump = jump && !jump.smooth && jump.top > maxTop && Math.abs(scrollY - maxTop) <= 1;
+    if (jump && (atClampedJump || Math.abs(scrollY - jump.top) <= 1)) {
+      const top = getPageScrollTop(jump.page);
+      pageJumpRef.current = { ...jump, top, smooth: false };
+      window.scrollBy({ top: top - scrollY, left: 0, behavior: "instant" });
+    } else if (!jump?.smooth) {
+      window.scrollBy({ top: delta, left: 0, behavior: "instant" });
+    }
+  }, [getPageScrollTop, heightPrefix, itemBaseHeights, params.resetKey, params.standalone]);
+
+  useLayoutEffect(() => {
     const settlePageJump = () => {
       const jump = pageJumpRef.current;
       if (!jump) return;
       // The smooth scroll may have loaded and measured previously virtual pages.
       const top = getPageScrollTop(jump.page);
-      if (Math.abs(window.scrollY - top) <= 1) return;
-      if (Math.abs(window.scrollY - jump.top) > 1) {
+      if (Math.abs(window.scrollY - top) <= 1) {
+        pageJumpRef.current = { ...jump, top, smooth: false };
+      } else if (Math.abs(window.scrollY - jump.top) <= 1) {
+        pageJumpRef.current = { ...jump, top, smooth: false };
+        window.scrollTo({ top, behavior: "instant" });
+      } else {
         pageJumpRef.current = null;
-        return;
       }
-      pageJumpRef.current = { page: jump.page, top };
-      window.scrollTo({ top, behavior: "instant" });
+      window.dispatchEvent(new Event("scroll"));
     };
     window.addEventListener("scrollend", settlePageJump);
     return () => window.removeEventListener("scrollend", settlePageJump);
@@ -1006,6 +996,7 @@ function useReadingWindow(params: {
   useEffect(() => {
     setItemBaseHeights({});
     setWindowRange({ start: 0, end: 0 });
+    currentPageRef.current = 1;
     setCurrentPage(1);
     setIsViewportActive(false);
     viewportActiveRef.current = false;
@@ -1064,12 +1055,17 @@ function useReadingWindow(params: {
 
         const jump = pageJumpRef.current;
         const atJump = jump && Math.abs(y - jump.top) <= 1;
-        const nextPage = atJump && jump.page >= startIdx + 1 && jump.page <= endIdx + 1
+        if (jump && !atJump && !jump.smooth) pageJumpRef.current = null;
+        const nextPage = jump && (jump.smooth || (atJump && jump.page >= startIdx + 1 && jump.page <= endIdx + 1))
           ? jump.page
           : startIdx + 1;
+        if (active && nextPage !== currentPageRef.current) {
+          currentPageRef.current = nextPage;
+          setCurrentPage(nextPage);
+          params.onPageChange(nextPage);
+        }
         if (active && (becameActive || nextPage !== params.pageIndexRef.current)) {
           params.pageIndexRef.current = nextPage;
-          setCurrentPage(nextPage);
           if (savePageTimerRef.current) window.clearTimeout(savePageTimerRef.current);
           const entry: ReadProgress = {
             aid: params.aid,
@@ -1123,6 +1119,7 @@ function useReadingWindow(params: {
     params.chapterMeta.chapterSort,
     params.coverUrl,
     params.imagesLength,
+    params.onPageChange,
     params.overscan,
     params.pageIndexRef,
     params.readTitle,
@@ -1134,10 +1131,9 @@ function useReadingWindow(params: {
     if (!params.startPage || params.startPage <= 1) return;
     if (initialScrollDoneRef.current) return;
     if (params.imagesLength === 0) return;
-    const targetPage = Math.min(params.imagesLength, params.startPage);
     initialScrollDoneRef.current = true;
-    window.scrollTo({ top: getPageTop(targetPage), behavior: "instant" });
-  }, [getPageTop, params.imagesLength, params.startPage]);
+    jumpToPage(params.startPage, true);
+  }, [jumpToPage, params.imagesLength, params.startPage]);
 
   useEffect(() => {
     const flush = () => {
@@ -1166,7 +1162,7 @@ function useReadingWindow(params: {
     listRef,
     windowRange,
     currentPage,
-    setItemBaseHeights,
+    handleMeasured,
     heightPrefix,
     totalHeight,
     isViewportActive,
@@ -1182,7 +1178,6 @@ type ReadingSegmentActivity = {
 };
 
 const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
-  session: Session;
   aid: string;
   adapter: ReadingAdapter;
   chapterItem: ChapterNavItem;
@@ -1193,11 +1188,13 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
   nightFilter?: NightFilter;
   active: boolean;
   showBoundary: boolean;
+  leavingRef: Ref<boolean>;
   maxConcurrencyRef: Ref<number>;
   showToast: (payload: { ok: boolean; text: string }) => void;
+  onAuthExpired?: () => Promise<boolean>;
   onActivity: (activity: ReadingSegmentActivity) => void;
   onRegisterReload: (chapterId: string, reload: (() => Promise<void>) | null) => void;
-  onRegisterReadKey: (chapterId: string, readKey: string | null) => void;
+  onRegisterReadCancel: RegisterReadCancel;
   onRegisterPageJump: (chapterId: string, jump: JumpToPage | null) => void;
   sectionRef: (chapterId: string, node: HTMLElement | null) => void;
 }) {
@@ -1207,15 +1204,14 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
   const [processed, setProcessed] = useState<ProcessedMap>({});
   const processedRef = useRef(processed);
   const objectUrlsByIndex = useRef<Map<number, string>>(new Map());
-  const readKeyRef = useRef(makeReadKey(props.aid, chapterId));
-  const genRef = useRef(0);
-  const leavingRef = useRef(false);
   const segmentConcurrencyRef = useRef(1);
-  const { inflightPages, inflightCount, inflightSet, handleInflightChange, resetInflight } =
+  const { inflightPages, inflightCount, inflightSet, handleInflightChange } =
     useInflightTracker();
   const [pumpToken, setPumpToken] = useState(0);
   const [visibleWindow, setVisibleWindow] = useState({ start: 0, end: 0 });
-  const [currentPage, setCurrentPage] = useState(1);
+  const [currentPage, setCurrentPage] = useState(props.startPage ?? 1);
+  const focusPageRef = useRef(currentPage);
+  const jumpPumpRef = useRef<(() => void) | null>(null);
 
   segmentConcurrencyRef.current = props.active
     ? Math.max(1, props.maxConcurrencyRef.current)
@@ -1235,6 +1231,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
       chapterId,
       adapter: props.adapter,
       showToast: props.showToast,
+      onAuthExpired: props.onAuthExpired,
     });
   const { loadInfoStats, errorCount } = useLoadInfoStats(processed, inflightCount, segmentNums);
 
@@ -1252,24 +1249,19 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
   }, [chapterId, loadChapter, props.onRegisterReload]);
 
   useEffect(() => {
-    const readKey = makeReadKey(props.aid, chapterId);
-    readKeyRef.current = readKey;
-    props.onRegisterReadKey(chapterId, readKey);
-    leavingRef.current = false;
     return () => {
-      props.onRegisterReadKey(chapterId, null);
-      leavingRef.current = true;
-      genRef.current += 1;
-      resetInflight();
       for (const url of objectUrlsByIndex.current.values()) {
         if (url.startsWith("blob:")) URL.revokeObjectURL(url);
       }
       objectUrlsByIndex.current.clear();
-      void invoke("api_read_cancel", { readKey }).catch(() => {
-        // ignore segment cancellation failures
-      });
     };
-  }, [chapterId, props.aid, props.onRegisterReadKey, resetInflight]);
+  }, []);
+
+  const handlePageChange = useCallback((page: number, focusJump?: boolean) => {
+    focusPageRef.current = page;
+    setCurrentPage(page);
+    if (focusJump) jumpPumpRef.current?.();
+  }, []);
 
   const handleWindowChange = useCallback((start: number, end: number) => {
     setVisibleWindow((prev) =>
@@ -1333,8 +1325,9 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
         aid={props.aid}
         chapterId={chapterId}
         adapter={props.adapter}
-        startPage={props.startPage}
         currentPage={currentPage}
+        focusPageRef={focusPageRef}
+        jumpPumpRef={jumpPumpRef}
         visibleStart={visibleWindow.start}
         visibleEnd={visibleWindow.end}
         images={images}
@@ -1342,13 +1335,11 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
         processedRef={processedRef}
         setProcessed={setProcessed}
         objectUrlsByIndex={objectUrlsByIndex}
-        readKeyRef={readKeyRef}
-        genRef={genRef}
-        leavingRef={leavingRef}
+        leavingRef={props.leavingRef}
         maxConcurrencyRef={segmentConcurrencyRef}
         requestToken={pumpToken}
-        resetToken={0}
         onInflightChange={handleInflightChange}
+        onRegisterReadCancel={props.onRegisterReadCancel}
       />
 
       {loading ? (
@@ -1357,9 +1348,17 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
         </div>
       ) : null}
 
-      {!loading && chapter && images.length === 0 ? (
-        <div className="rounded-lg bg-white p-3 text-sm text-zinc-600">
-          没有图片数据（chapter.images 为空）
+      {!loading && (!chapter || images.length === 0) ? (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-zinc-200 bg-surface p-3 text-sm text-zinc-700">
+          <span>{chapter ? "没有图片数据（chapter.images 为空），可能是当前节点异常或登录态波动" : "章节加载失败"}</span>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-1 hover:bg-zinc-100"
+            onClick={() => void loadChapter()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            重新加载
+          </button>
         </div>
       ) : null}
 
@@ -1396,7 +1395,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
         inflightSet={inflightSet}
         pageIndexRef={pageIndexRef}
         onRetry={onRetry}
-        onPageChange={setCurrentPage}
+        onPageChange={handlePageChange}
         onWindowChange={handleWindowChange}
         onActivePage={handleActivePage}
         onRegisterPageJump={props.onRegisterPageJump}
@@ -1415,6 +1414,7 @@ export default function ReadingPage(props: {
   backLabel?: string;
   /** Pre-built adapter; when omitted the JM one is created. */
   adapter?: ReadingAdapter;
+  onAuthExpired?: () => Promise<boolean>;
   onBack: () => void;
   onGoHome: () => void;
   onOpenChapter: (chapterId: string, chapterTitle: string) => void;
@@ -1439,7 +1439,7 @@ export default function ReadingPage(props: {
   const sectionRefs = useRef(new Map<string, HTMLElement>());
   const reloadRefs = useRef(new Map<string, () => Promise<void>>());
   const pageJumpRefs = useRef(new Map<string, JumpToPage>());
-  const readKeysRef = useRef(new Map<string, string>());
+  const cancelReadsRef = useRef(new Map<string, () => void>());
   const pendingAnchorRef = useRef<{ chapterId: string; top: number } | null>(null);
   const pendingScrollChapterRef = useRef<string | null>(null);
   const [volumeKeys, setVolumeKeys] = useState(() => getReadVolumeKeys());
@@ -1449,9 +1449,11 @@ export default function ReadingPage(props: {
 
   // One adapter drives every segment in this reader, so nothing else about the
   // scrolling or preloading machinery depends on it.
+  const cookiesRef = useRef(props.session.cookies);
+  cookiesRef.current = props.session.cookies;
   const adapter = useMemo(
-    () => props.adapter ?? createReadingAdapter({ cookies: props.session.cookies }),
-    [props.adapter, props.session.cookies],
+    () => props.adapter ?? createReadingAdapter({ getCookies: () => cookiesRef.current }),
+    [props.adapter],
   );
 
   const sortedChapters = useMemo(() => {
@@ -1612,9 +1614,9 @@ export default function ReadingPage(props: {
     [],
   );
 
-  const handleRegisterReadKey = useCallback((chapterId: string, readKey: string | null) => {
-    if (readKey) readKeysRef.current.set(chapterId, readKey);
-    else readKeysRef.current.delete(chapterId);
+  const handleRegisterReadCancel = useCallback<RegisterReadCancel>((chapterId, cancel) => {
+    if (cancel) cancelReadsRef.current.set(chapterId, cancel);
+    else cancelReadsRef.current.delete(chapterId);
   }, []);
 
   const handleRegisterPageJump = useCallback((chapterId: string, jump: JumpToPage | null) => {
@@ -1623,13 +1625,7 @@ export default function ReadingPage(props: {
   }, []);
 
   const cancelRegisteredReads = useCallback(() => {
-    const readKeys = [...readKeysRef.current.values()];
-    readKeysRef.current.clear();
-    for (const readKey of readKeys) {
-      void invoke("api_read_cancel", { readKey }).catch(() => {
-        // ignore segment cancellation failures
-      });
-    }
+    for (const cancel of cancelReadsRef.current.values()) cancel();
   }, []);
 
   const handleSegmentActivity = useCallback(
@@ -1855,7 +1851,7 @@ export default function ReadingPage(props: {
     <ReadingPullContainer
       rootRef={rootRef}
       zoomResetRef={resetZoomRef}
-      className="safe-area-top relative min-h-screen select-none overflow-clip bg-zinc-100 px-4 pt-4 pb-[calc(var(--safe-area-bottom,0px)+5.5rem)] text-zinc-900 sm:px-6 sm:pt-6"
+      className="safe-area-top relative min-h-screen select-none overflow-clip bg-zinc-100 px-4 pt-4 pb-[calc(var(--safe-area-bottom,0px)+5.5rem)] text-zinc-900 [overflow-anchor:none] sm:px-6 sm:pt-6"
       loading={false}
       onRefresh={handleRefresh}
       canPullUp={Boolean(nextChapter)}
@@ -1899,8 +1895,7 @@ export default function ReadingPage(props: {
           const chapterId = toNavigationId(chapterItem.id);
           return (
             <ReadingChapterSegment
-              key={chapterId}
-              session={props.session}
+              key={`${props.aid}:${chapterId}`}
               aid={props.aid}
               adapter={adapter}
               chapterItem={chapterItem}
@@ -1911,11 +1906,13 @@ export default function ReadingPage(props: {
               nightFilter={nightFilter}
               active={chapterId === activeActivity.chapterId}
               showBoundary={continuousReading}
+              leavingRef={leavingRef}
               maxConcurrencyRef={maxConcurrencyRef}
               showToast={showToast}
+              onAuthExpired={props.onAuthExpired}
               onActivity={handleSegmentActivity}
               onRegisterReload={handleRegisterReload}
-              onRegisterReadKey={handleRegisterReadKey}
+              onRegisterReadCancel={handleRegisterReadCancel}
               onRegisterPageJump={handleRegisterPageJump}
               sectionRef={handleSectionRef}
             />

@@ -1,5 +1,6 @@
 import { isAuthExpiredError } from "../auth/errors";
 import { isAccountSession, type Session } from "../auth/session";
+import { applyFavoriteOverrides, isKnownFavorite, parseFavoriteFlag, recordFavoriteIds } from "../cache/favoriteIds";
 import { getAllReadProgress } from "../reading/progress";
 import { createSearchAdapter } from "../sources/searchAdapter";
 import { readJsonStorage, writeJsonStorage } from "../utils/storage";
@@ -8,6 +9,7 @@ const TAGS_KEY = "jm_album_tags_cache_v1";
 const TAGS_TTL = 14 * 24 * 60 * 60 * 1000;
 const RECOMMEND_PREFIX = "jm_home_recommend_v1";
 const RECOMMEND_TTL = 6 * 60 * 60 * 1000;
+const FAVORITE_IDS_TTL = 10 * 60 * 1000;
 const MAX_RECOMMENDATIONS = 10;
 const MAX_TAG_SAMPLES = 6;
 const TAG_BATCH_DELAY_MS = 150;
@@ -42,6 +44,13 @@ type RecommendationCache = {
   savedAt: number;
 };
 
+type WeightedTag = { tag: string; weight: number };
+type FavoriteProfile = {
+  favoriteAids: Set<string>;
+  savedAt: number;
+  tagProfile?: { aidsKey: string; tags: WeightedTag[] };
+};
+
 function readTagsCache(): Record<string, TagEntry> {
   const cache = readJsonStorage<Record<string, TagEntry>>(TAGS_KEY);
   return cache && typeof cache === "object" && !Array.isArray(cache) ? cache : {};
@@ -71,15 +80,22 @@ export function getAlbumTagsCache(aid: string | number): string[] | null {
 
 const search = createSearchAdapter();
 let albumQueue: Promise<void> = Promise.resolve();
-const pendingByUid = new Map<string, { force: boolean; promise: Promise<RecommendationResult> }>();
+const profilesByUid = new Map<string, FavoriteProfile>();
+const pendingByUid = new Map<string, {
+  force: boolean;
+  forceFavoritesRefresh: boolean;
+  controller: AbortController;
+  promise: Promise<RecommendationResult>;
+}>();
+
+export function clearFavoriteRecommendationProfile(uid: string): void {
+  profilesByUid.delete(uid);
+  pendingByUid.get(uid)?.controller.abort();
+  pendingByUid.delete(uid);
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-function wrapNonAuthError(reason: unknown, fallbackMessage: string): Error {
-  if (isAuthExpiredError(reason)) return new Error(fallbackMessage);
-  return reason instanceof Error ? reason : new Error(String(reason || fallbackMessage));
 }
 
 function fillMissingTags(
@@ -92,6 +108,7 @@ function fillMissingTags(
     const { invoke } = await import("@tauri-apps/api/core");
     const sample = aids.slice(0, MAX_TAG_SAMPLES);
     let lastFailure: PromiseRejectedResult | undefined;
+    let authFailure: PromiseRejectedResult | undefined;
     for (let index = 0; index < sample.length; index += 2) {
       if (index > 0) await sleep(TAG_BATCH_DELAY_MS);
       const results = await Promise.allSettled(sample.slice(index, index + 2).map(async (aid) => {
@@ -104,20 +121,20 @@ function fillMissingTags(
       }));
       for (const result of results) {
         if (result.status !== "rejected") continue;
-        // api_favorites already succeeded with these cookies; treat single-album 403/failures as skippable.
         lastFailure = result;
+        if (isAuthExpiredError(result.reason)) authFailure = result;
       }
     }
     if (!tagsByAid.size && lastFailure) {
-      throw wrapNonAuthError(lastFailure.reason, "获取收藏作品标签受限，请稍后重试");
+      throw (authFailure ?? lastFailure).reason;
     }
   });
   albumQueue = task.catch(() => {});
   return task;
 }
 
-function preferredTags(tagsByAid: Map<string, string[]>): { tag: string; weight: number }[] {
-  const counts = new Map<string, { tag: string; weight: number }>();
+function preferredTags(tagsByAid: Map<string, string[]>): WeightedTag[] {
+  const counts = new Map<string, WeightedTag>();
   for (const tags of tagsByAid.values()) {
     const seen = new Set<string>();
     for (const tag of tags) {
@@ -150,6 +167,7 @@ function readAids(): Set<string> {
 
 function collectRecommendations(
   candidates: unknown[],
+  uid: string,
   favoriteAids: ReadonlySet<string>,
   previousAids: ReadonlySet<string>,
 ): RecommendedAlbum[] {
@@ -160,29 +178,32 @@ function collectRecommendations(
 
   const read = readAids();
   const seen = new Set(favoriteAids);
-  const fresh: unknown[] = [];
-  const previous: unknown[] = [];
-  const alreadyRead: unknown[] = [];
+  const fresh: RecommendedAlbum[] = [];
   for (const item of candidates) {
     const aid = search.itemId(item);
-    if (!aid || seen.has(aid)) continue;
+    if (!aid || seen.has(aid) || read.has(aid) || previousAids.has(aid) || isKnownFavorite(uid, [aid]) === true) continue;
     seen.add(aid);
-    const group = read.has(aid) ? alreadyRead : previousAids.has(aid) ? previous : fresh;
-    group.push(item);
-  }
-  return [...fresh, ...previous, ...alreadyRead].slice(0, MAX_RECOMMENDATIONS).map((item) => {
-    const aid = search.itemId(item);
-    return {
+    fresh.push({
       aid,
       title: search.itemTitle(item) || `JM${aid}`,
       author: search.itemAuthor(item),
       cover: search.itemCover(item),
-    };
-  });
+    });
+    if (fresh.length === MAX_RECOMMENDATIONS) break;
+  }
+  return fresh;
 }
 
-async function recall(session: Session, previousAids: ReadonlySet<string>): Promise<RecommendationResult> {
-  const { cookies } = session;
+async function loadFavoriteProfile(
+  uid: string,
+  cookies: Session["cookies"],
+  forceRefresh: boolean,
+  signal: AbortSignal,
+): Promise<FavoriteProfile> {
+  const cached = profilesByUid.get(uid);
+  if (!forceRefresh && cached && Date.now() - cached.savedAt < FAVORITE_IDS_TTL &&
+    applyFavoriteOverrides(uid, cached.favoriteAids).size > 0) return cached;
+
   const { invoke } = await import("@tauri-apps/api/core");
   const favorites = await invoke<{ list?: { id?: string | number; aid?: string | number }[] }>(
     "api_favorites", { page: "1", sort: "mr", folderId: "0", cookies },
@@ -192,7 +213,16 @@ async function recall(session: Session, previousAids: ReadonlySet<string>): Prom
       .map((item) => String(item?.id ?? item?.aid ?? "").trim())
       .filter((aid) => /^\d+$/.test(aid)),
   );
-  if (!favoriteAids.size) return { items: [], status: "no_favorites" };
+  signal.throwIfAborted();
+  recordFavoriteIds(uid, favoriteAids);
+  const profile = { favoriteAids, savedAt: Date.now() };
+  profilesByUid.set(uid, profile);
+  return profile;
+}
+
+async function getTagProfile(profile: FavoriteProfile, favoriteAids: ReadonlySet<string>, cookies: Session["cookies"]) {
+  const aidsKey = [...favoriteAids].join(",");
+  if (profile.tagProfile?.aidsKey === aidsKey) return profile.tagProfile.tags;
 
   const tagsByAid = new Map<string, string[]>();
   for (const aid of favoriteAids) {
@@ -206,6 +236,24 @@ async function recall(session: Session, previousAids: ReadonlySet<string>): Prom
   }
 
   const tags = preferredTags(tagsByAid);
+  profile.tagProfile = { aidsKey, tags };
+  return tags;
+}
+
+async function recall(
+  session: Session,
+  uid: string,
+  previousAids: ReadonlySet<string>,
+  forceFavoritesRefresh: boolean,
+  signal: AbortSignal,
+): Promise<RecommendationResult> {
+  const { cookies } = session;
+  const profile = await loadFavoriteProfile(uid, cookies, forceFavoritesRefresh, signal);
+  const favoriteAids = applyFavoriteOverrides(uid, profile.favoriteAids);
+  if (!favoriteAids.size) return { items: [], status: "no_favorites" };
+
+  const tags = [...await getTagProfile(profile, favoriteAids, cookies)];
+  signal.throwIfAborted();
   if (!tags.length) return { items: [], status: "empty" };
   const selected = Array.from({ length: Math.min(3, tags.length) }, () =>
     tags.splice(weightedIndex(tags), 1)[0].tag);
@@ -219,55 +267,68 @@ async function recall(session: Session, previousAids: ReadonlySet<string>): Prom
 
   const candidates: unknown[][] = [];
   let firstFailure: PromiseRejectedResult | undefined;
+  let authFailure: PromiseRejectedResult | undefined;
+  const excludedFavorites = applyFavoriteOverrides(uid, profile.favoriteAids);
   for (const result of results) {
     if (result.status === "rejected") {
-      // api_favorites already verified the session; do not misclassify search 403/WAF as auth expiry.
       firstFailure ??= result;
+      if (isAuthExpiredError(result.reason)) authFailure ??= result;
       continue;
     }
     candidates.push(result.value);
     for (const item of result.value) {
       const favorite = (item as { is_favorite?: unknown } | null)?.is_favorite;
-      if (favorite === true || favorite === 1 || favorite === "1") favoriteAids.add(search.itemId(item));
+      const aid = search.itemId(item);
+      if (aid && parseFavoriteFlag(favorite) === true && isKnownFavorite(uid, [aid]) !== false) {
+        excludedFavorites.add(aid);
+      }
     }
   }
   if (!candidates.length && firstFailure) {
-    throw wrapNonAuthError(firstFailure.reason, "推荐搜索暂时受限，请稍后重试");
+    throw (authFailure ?? firstFailure).reason;
   }
 
-  const items = collectRecommendations(candidates.flat(), favoriteAids, previousAids);
+  const items = collectRecommendations(candidates.flat(), uid, excludedFavorites, previousAids);
   return { items, status: items.length > 0 ? "ok" : "empty" };
 }
 
-export async function getFavoriteRecommendations(session: Session, force = false): Promise<RecommendationResult> {
+export async function getFavoriteRecommendations(
+  session: Session,
+  force = false,
+  forceFavoritesRefresh = false,
+): Promise<RecommendationResult> {
   if (!isAccountSession(session)) return { items: [], status: "guest" };
   const uid = String(session.user.uid).trim();
   const key = `${RECOMMEND_PREFIX}:${uid}`;
   const pending = pendingByUid.get(uid);
   if (pending) {
-    if (!force || pending.force) return pending.promise;
-    await pending.promise;
-    return getFavoriteRecommendations(session, true);
+    if ((!force || pending.force) && (!forceFavoritesRefresh || pending.forceFavoritesRefresh)) return pending.promise;
+    await pending.promise.catch(() => {});
+    pending.controller.signal.throwIfAborted();
+    return getFavoriteRecommendations(session, force, forceFavoritesRefresh);
   }
 
   const cached = readJsonStorage<RecommendationCache>(key);
-  if (!force && Array.isArray(cached?.items) && cached.items.length > 0 && Date.now() - cached.savedAt < RECOMMEND_TTL) {
+  if (!force && !forceFavoritesRefresh && Array.isArray(cached?.items) && cached.items.length > 0 && Date.now() - cached.savedAt < RECOMMEND_TTL) {
     const excluded = readAids();
-    const items = cached.items.filter((item) => item?.aid && !excluded.has(item.aid)).slice(0, MAX_RECOMMENDATIONS);
+    const items = cached.items.filter((item) =>
+      item?.aid && !excluded.has(item.aid) && isKnownFavorite(uid, [item.aid]) !== true).slice(0, MAX_RECOMMENDATIONS);
     if (items.length) return { items, status: "ok" };
   }
 
   const previousAids = new Set(force && Array.isArray(cached?.items)
     ? cached.items.map((item) => item?.aid)
     : []);
-  const promise = recall(session, previousAids).then((result) => {
+  const controller = new AbortController();
+  const promise = recall(session, uid, previousAids, forceFavoritesRefresh, controller.signal).then((result) => {
+    controller.signal.throwIfAborted();
     if (result.items.length) {
       writeJsonStorage(key, { items: result.items, savedAt: Date.now() } satisfies RecommendationCache);
     }
     return result;
   }).finally(() => {
-    pendingByUid.delete(uid);
+    if (pendingByUid.get(uid)?.controller === controller) pendingByUid.delete(uid);
   });
-  pendingByUid.set(uid, { force, promise });
+  pendingByUid.set(uid, { force, forceFavoritesRefresh, controller, promise });
   return promise;
 }
