@@ -29,7 +29,8 @@ function MobileBottomNav() {
         {NAV_ITEMS.filter(({ mobileLabel }) => mobileLabel).map(({ to, mobileLabel, Icon }) => {
           const active =
             (to === "/home/home" ? pathname === to : pathname.startsWith(to)) ||
-            (to === "/home/settings" && pathname.startsWith("/home/daily"));
+            (to === "/home/settings" &&
+              (pathname.startsWith("/home/daily") || pathname.startsWith("/home/heatmap")));
 
           return (
             <Link

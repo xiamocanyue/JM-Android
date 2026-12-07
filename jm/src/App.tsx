@@ -34,6 +34,7 @@ const LoginPage = lazy(() => import("./pages/LoginPage"));
 const FavoritesPage = lazy(() => import("./pages/FavoritesPage"));
 const CachedPage = lazy(() => import("./pages/CachedPage"));
 const DailyPage = lazy(() => import("./pages/DailyPage"));
+const ReadingHeatmapPage = lazy(() => import("./pages/ReadingHeatmapPage"));
 const HistoryPage = lazy(() => import("./pages/HistoryPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
@@ -42,6 +43,7 @@ type HomeSub =
   | "favorites"
   | "cached"
   | "daily"
+  | "heatmap"
   | "history"
   | "settings";
 
@@ -92,6 +94,7 @@ function normalizeHomeSub(value?: string): HomeSub {
     case "favorites":
     case "cached":
     case "daily":
+    case "heatmap":
     case "history":
     case "settings":
     case "home":
@@ -109,6 +112,8 @@ function homeTitle(sub: HomeSub) {
       return "已缓存";
     case "daily":
       return "签到";
+    case "heatmap":
+      return "阅读热力图";
     case "history":
       return "浏览记录";
     case "settings":
@@ -282,6 +287,7 @@ function HomeLayout(props: {
                     />
                   }
                 />
+                <Route path="heatmap" element={<ReadingHeatmapPage />} />
                 <Route path="category_rank" element={<Navigate to="/home/home" replace />} />
                 <Route
                   path="history"

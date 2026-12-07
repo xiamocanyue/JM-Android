@@ -36,6 +36,8 @@ import {
   subscribeSettings,
 } from "../settings/userSettings";
 import { hasAndroidShell } from "../platform/shell";
+import { formatHoursText } from "../stats/heatmap";
+import { listDays, summarize } from "../stats/readStats";
 import {
   ACCENTS,
   getAccent,
@@ -54,6 +56,7 @@ import {
 import { useToast } from "../components/Toast";
 import {
   CalendarCheck,
+  CalendarDays,
   Check,
   ChevronDown,
   ChevronRight,
@@ -158,6 +161,7 @@ function SettingsToggleRow({ label, description, checked, onChange }: {
 }
 
 export default function SettingsPage(props: { session: Session; onLogout: () => void }) {
+  const [recentReadingHours] = useState(() => formatHoursText(summarize(listDays()).thisWeekMs));
   const { showToast } = useToast();
   const isLoggedIn = isAccountSession(props.session);
   const [wheelMultiplier, setWheelMultiplier] = useState(() => getReadWheelMultiplier());
@@ -646,6 +650,24 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
           <span className="block truncate text-[11px] text-zinc-500">连续签到可累积金币</span>
         </span>
         <ChevronRight className="h-4 w-4 flex-none text-zinc-400" />
+      </NavLink>
+
+      <NavLink
+        to="/home/heatmap"
+        state={{ fromSettings: true }}
+        className="flex items-center gap-2.5 rounded-lg bg-surface p-3.5 sm:gap-3 sm:p-4"
+      >
+        <span className="flex h-10 w-10 flex-none items-center justify-center rounded-pill bg-accent/10 text-accent">
+          <CalendarDays className="h-5 w-5" aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[13px] font-medium text-zinc-900">当月阅读热力图</span>
+          <span className="block text-[11px] text-zinc-600">最近 7 天阅读：{recentReadingHours}</span>
+        </span>
+        <span className="flex flex-none items-center gap-1 rounded-pill bg-accent-strong px-2.5 py-1.5 text-xs font-medium text-accent-fg">
+          查看热力图
+          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+        </span>
       </NavLink>
 
       <div className="rounded-lg bg-white p-4">

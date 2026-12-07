@@ -1,22 +1,83 @@
 type FavoriteEntry = { favorited: boolean; changedAt?: number };
 
 const storagePrefix = "jm_favorite_ids_v1:";
+const maxEntriesPerUid = 2500;
 const entriesByUid = new Map<string, Map<string, FavoriteEntry>>();
 const listenersByUid = new Map<string, Set<() => void>>();
+let lastChange = 0;
+
+function readEntries(saved: string | null): Map<string, FavoriteEntry> {
+  const entries = new Map<string, FavoriteEntry>();
+  if (saved === null) return entries;
+  try {
+    const parsed: unknown = JSON.parse(saved);
+    if (!Array.isArray(parsed)) return entries;
+    for (const pair of parsed) {
+      if (!Array.isArray(pair)) continue;
+      const [aid, entry] = pair;
+      if (typeof aid !== "string" || !aid.trim() || typeof entry?.favorited !== "boolean") continue;
+      const changedAt = Number.isFinite(entry.changedAt) ? entry.changedAt as number : undefined;
+      if (changedAt !== undefined) lastChange = Math.max(lastChange, changedAt);
+      entries.set(aid, { favorited: entry.favorited, changedAt });
+    }
+  } catch {
+    // Ignore a corrupt cache.
+  }
+  return entries;
+}
+
+function trimEntries(entries: Map<string, FavoriteEntry>): void {
+  for (const [aid, entry] of entries) {
+    if (entries.size <= maxEntriesPerUid) return;
+    if (entry.changedAt === undefined) entries.delete(aid);
+  }
+  if (entries.size <= maxEntriesPerUid) return;
+  const oldestFirst = [...entries].sort(([, a], [, b]) => (a.changedAt ?? 0) - (b.changedAt ?? 0));
+  for (const [aid] of oldestFirst.slice(0, entries.size - maxEntriesPerUid)) entries.delete(aid);
+}
+
+function persist(uid: string, entries: Map<string, FavoriteEntry>): boolean {
+  try {
+    localStorage.setItem(storagePrefix + uid, JSON.stringify([...entries]));
+    return true;
+  } catch {
+    // The in-memory copy is already up to date.
+    return false;
+  }
+}
 
 function entriesFor(uid: string): Map<string, FavoriteEntry> {
   const existing = entriesByUid.get(uid);
   if (existing) return existing;
 
-  let entries = new Map<string, FavoriteEntry>();
+  const key = storagePrefix + uid;
+  let saved: string | null = null;
+  let legacy: string | null = null;
   try {
-    const saved = sessionStorage.getItem(storagePrefix + uid);
-    if (saved) entries = new Map(JSON.parse(saved));
+    saved = localStorage.getItem(key);
   } catch {
-    // Keep the store usable when browser storage is unavailable.
+    // A readable session cache can still seed the in-memory store.
   }
-  for (const entry of entries.values()) lastChange = Math.max(lastChange, entry.changedAt ?? 0);
+  if (saved === null) {
+    try {
+      legacy = sessionStorage.getItem(key);
+    } catch {
+      // Both browser stores can be unavailable.
+    }
+  }
+  const entries = readEntries(saved ?? legacy);
+  const oversized = entries.size > maxEntriesPerUid;
+  trimEntries(entries);
   entriesByUid.set(uid, entries);
+  if (legacy !== null && persist(uid, entries)) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // The migrated local copy takes precedence.
+    }
+  } else if (saved !== null && oversized) {
+    persist(uid, entries);
+  }
   return entries;
 }
 
@@ -25,11 +86,8 @@ function notify(uid: string): void {
 }
 
 function save(uid: string, entries: Map<string, FavoriteEntry>): void {
-  try {
-    sessionStorage.setItem(storagePrefix + uid, JSON.stringify([...entries]));
-  } catch {
-    // The in-memory copy is already up to date.
-  }
+  trimEntries(entries);
+  persist(uid, entries);
   notify(uid);
 }
 
@@ -48,14 +106,14 @@ export function recordFavoriteIds(uid: string, aids: Iterable<string>): void {
   let changed = false;
   for (const value of aids) {
     const aid = value.trim();
-    if (!aid || entries.has(aid)) continue;
+    if (!aid || entries.get(aid)?.changedAt !== undefined) continue;
+    // Reinsert learned IDs in observation order so trimming removes the oldest.
+    entries.delete(aid);
     entries.set(aid, { favorited: true });
     changed = true;
   }
   if (changed) save(uid, entries);
 }
-
-let lastChange = 0;
 
 export function setFavoriteId(uid: string, aid: string, favorited: boolean, aliases: readonly string[] = []): void {
   const entries = entriesFor(uid);
@@ -97,16 +155,19 @@ export function applyFavoriteOverrides(uid: string, aids: ReadonlySet<string>): 
 
 export function clearFavoriteIds(uid?: string): void {
   const uids = uid === undefined ? [...entriesByUid.keys()] : [uid];
-  try {
-    if (uid !== undefined) {
-      sessionStorage.removeItem(storagePrefix + uid);
-    } else {
-      for (const key of Object.keys(sessionStorage)) {
-        if (key.startsWith(storagePrefix)) sessionStorage.removeItem(key);
+  for (const getStorage of [() => localStorage, () => sessionStorage]) {
+    try {
+      const storage = getStorage();
+      if (uid !== undefined) {
+        storage.removeItem(storagePrefix + uid);
+      } else {
+        for (const key of Object.keys(storage)) {
+          if (key.startsWith(storagePrefix)) storage.removeItem(key);
+        }
       }
+    } catch {
+      // Clear the other storage and the in-memory entries if possible.
     }
-  } catch {
-    // The in-memory entries can still be cleared.
   }
   for (const id of uids) entriesByUid.delete(id);
   for (const id of uids) notify(id);

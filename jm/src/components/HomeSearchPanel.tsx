@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
-import { Loader2, Search } from "lucide-react";
+import { Heart, Loader2, Search } from "lucide-react";
 
-import { loadSession, type Session } from "../auth/session";
+import { isAccountSession, loadSession, type Session } from "../auth/session";
 import { requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
+import { getFavoriteOverride, isKnownFavorite, parseFavoriteFlag, recordFavoriteIds, subscribeFavoriteIds } from "../cache/favoriteIds";
 import AlbumGridCard from "./AlbumGridCard";
 import CoverImage from "./CoverImage";
 import EmptyState from "./EmptyState";
 import ListViewToggle from "./ListViewToggle";
 import HomeCategoryTags from "./HomeCategoryTags";
 import { usePersistedViewMode } from "../hooks/usePersistedViewMode";
+import { registerBackHandler } from "../platform/shell";
 import { createSearchAdapter } from "../sources/searchAdapter";
 import { parseShareQuery, type ParsedSearchQuery } from "../utils/searchQueryParser";
 import {
@@ -50,6 +52,7 @@ type SearchBreakdown = Pick<ParsedSearchQuery, "raw" | "coreTitle" | "authors"> 
 };
 
 type SearchState = {
+  favoriteUid?: string | null;
   queryInput: string;
   query: string;
   sort: SortKey;
@@ -145,6 +148,7 @@ function normalizeState(value: unknown): SearchState | null {
     ? searchBreakdown(parseShareQuery(shareText), raw.parsedQuery?.allowAutoFallback !== false)
     : null;
   return {
+    favoriteUid: typeof raw.favoriteUid === "string" ? raw.favoriteUid : null,
     queryInput: typeof raw.queryInput === "string" ? raw.queryInput : "",
     query: typeof raw.query === "string" ? raw.query : "",
     sort: isSortKey(raw.sort) ? raw.sort : base.sort,
@@ -179,6 +183,10 @@ function saveState(state: SearchState) {
 
 export type OpenHomeComic = (aid: string, options?: { fromPath: string; replace: boolean }) => void;
 
+function searchFavoriteFlag(item: unknown): boolean | null {
+  return parseFavoriteFlag((item as { is_favorite?: unknown } | null)?.is_favorite);
+}
+
 export default function HomeSearchPanel(props: {
   active: boolean;
   session: Session;
@@ -187,6 +195,7 @@ export default function HomeSearchPanel(props: {
 }) {
   const adapter = useMemo(createSearchAdapter, []);
   const { active } = props;
+  const favoriteUid = isAccountSession(props.session) ? String(props.session.user.uid).trim() : null;
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const scrollSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -199,6 +208,7 @@ export default function HomeSearchPanel(props: {
     const urlQuery = parseShareQuery(searchParams.get("q") ?? "");
     const sort = coerceSort(searchParams.get("sort") ?? loadSort());
     return active && urlQuery.raw && cached?.query === urlQuery.raw && cached.sort === sort &&
+      cached.favoriteUid === favoriteUid &&
       (!urlQuery.jmId || cached.parsedQuery)
       ? cached
       : emptyState(sort);
@@ -223,6 +233,7 @@ export default function HomeSearchPanel(props: {
   const [errorText, setErrorText] = useState("");
   const [viewMode, setViewMode] = usePersistedViewMode(VIEW_KEY, "card");
   const [history, setHistory] = useState(loadHistory);
+  const [, setFavoriteRevision] = useState(0);
   const historyRef = useRef(history);
 
   const composingRef = useRef(false);
@@ -246,6 +257,26 @@ export default function HomeSearchPanel(props: {
   useEffect(() => {
     saveBatchSize(batchSize);
   }, [batchSize]);
+
+  useEffect(() => {
+    if (!active || favoriteUid === null) return;
+    const refresh = () => setFavoriteRevision((revision) => revision + 1);
+    const unsubscribe = subscribeFavoriteIds(favoriteUid, refresh);
+    refresh();
+    return unsubscribe;
+  }, [active, favoriteUid]);
+
+  useEffect(() => {
+    if (!active || favoriteUid === null) return;
+    const aids = items.filter((item) => searchFavoriteFlag(item) === true).map((item) => adapter.itemId(item));
+    if (aids.length) recordFavoriteIds(favoriteUid, aids);
+  }, [active, adapter, favoriteUid, items]);
+
+  const isResultFavorited = (aid: string, item: unknown): boolean => {
+    if (favoriteUid === null || !aid) return false;
+    return getFavoriteOverride(favoriteUid, [aid]) ??
+      (searchFavoriteFlag(item) === true || isKnownFavorite(favoriteUid, [aid]) === true);
+  };
 
   const list = visibleCount > 0 ? items.slice(0, visibleCount) : [];
   const hasMoreInBuffer = visibleCount < items.length;
@@ -378,6 +409,7 @@ export default function HomeSearchPanel(props: {
 
   const stateRef = useRef<SearchState>(initial);
   stateRef.current = {
+    favoriteUid,
     queryInput,
     query: committedQuery,
     sort: searchSort,
@@ -610,12 +642,22 @@ export default function HomeSearchPanel(props: {
     if (!active) setSearchParams({ search: "1" }, { replace: true });
   };
 
-  const closePanel = () => {
+  const closePanel = useCallback(() => {
     queryInputRef.current?.blur();
     resetResults("", searchSort);
     saveState(emptyState(searchSort));
     setSearchParams({}, { replace: true });
-  };
+  }, [resetResults, searchSort, setSearchParams]);
+  const closePanelRef = useRef(closePanel);
+  closePanelRef.current = closePanel;
+
+  useEffect(() => {
+    if (!active) return;
+    return registerBackHandler(() => {
+      closePanelRef.current();
+      return true;
+    });
+  }, [active]);
 
   const changeSort = (sort: SortKey) => {
     if (sort === searchSort) return;
@@ -859,6 +901,7 @@ export default function HomeSearchPanel(props: {
                 <div className="grid grid-cols-2 gap-x-4 gap-y-5 md:grid-cols-3">
                   {list.map((item, idx) => {
                     const aid = adapter.itemId(item);
+                    const isFavorited = isResultFavorited(aid, item);
                     return (
                       <AlbumGridCard
                         key={`${aid}-${idx}`}
@@ -866,6 +909,7 @@ export default function HomeSearchPanel(props: {
                         title={adapter.itemTitle(item) || `搜索结果 ${idx + 1}`}
                         author={adapter.itemAuthor(item)}
                         coverUrl={adapter.itemCover(item)}
+                        favorited={isFavorited}
                         onOpen={() => openResult(item)}
                       />
                     );
@@ -875,6 +919,7 @@ export default function HomeSearchPanel(props: {
                 <div className="flex flex-col gap-2">
                   {list.map((item, idx) => {
                     const aid = adapter.itemId(item);
+                    const isFavorited = isResultFavorited(aid, item);
                     const title = adapter.itemTitle(item) || `搜索结果 ${idx + 1}`;
                     const author = adapter.itemAuthor(item);
                     const row = item as { category?: { title?: string }; category_sub?: { title?: string } } | null;
@@ -902,10 +947,18 @@ export default function HomeSearchPanel(props: {
                             >
                               {title}
                             </button>
-                            <div className="mt-1 truncate text-xs text-zinc-600">
-                              {author ? `${author} · ` : ""}
-                              {category ? `${category} · ` : ""}
-                              {adapter.idLabel}：{aid || "—"}
+                            <div className="mt-1 flex items-center gap-1.5 text-xs text-zinc-600">
+                              <span className="min-w-0 truncate">
+                                {author ? `${author} · ` : ""}
+                                {category ? `${category} · ` : ""}
+                                {adapter.idLabel}：{aid || "—"}
+                              </span>
+                              {isFavorited ? (
+                                <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-pill bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-700">
+                                  <Heart className="h-2.5 w-2.5 fill-rose-500 text-rose-500" aria-hidden="true" />
+                                  已收藏
+                                </span>
+                              ) : null}
                             </div>
                           </div>
                         </div>

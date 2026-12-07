@@ -4,8 +4,8 @@
  * 用法（在阅读页里）：
  *
  * ```ts
- * const stop = startReadingClock(aid, chapterId);
- * return stop;   // 换章节时先停再开；离开阅读页时 stop
+ * const clock = startReadingClock(aid, chapterId);
+ * return () => clock.stop(); // 换章节或离开阅读页时停表
  * ```
  *
  * 两个容易做错的点，这里都处理了：
@@ -60,10 +60,9 @@ export function startReadingClock(
   };
 
   const pause = () => {
-    if (timer !== null) {
-      window.clearInterval(timer);
-      timer = null;
-    }
+    if (timer === null) return;
+    window.clearInterval(timer);
+    timer = null;
     flush();
   };
 
@@ -78,20 +77,15 @@ export function startReadingClock(
     else resume();
   };
 
-  if (!isHidden()) {
-    lastActiveAt = Date.now();
-    timer = window.setInterval(flush, heartbeatMs);
-  }
+  if (!isHidden()) resume();
   document.addEventListener("visibilitychange", onVisibility);
 
   return {
     stop() {
       if (stopped) return;
       // 先把还没落盘的那一段记掉，再停表。
-      flush();
+      pause();
       stopped = true;
-      if (timer !== null) window.clearInterval(timer);
-      timer = null;
       document.removeEventListener("visibilitychange", onVisibility);
     },
     elapsed() {

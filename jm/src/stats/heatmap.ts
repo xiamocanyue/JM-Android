@@ -102,6 +102,69 @@ export function buildHeatmap(
   return model;
 }
 
+export type MonthHeatCell = HeatCell & {
+  dayOfMonth: number;
+  inMonth: boolean;
+  isToday: boolean;
+};
+
+export type MonthHeatmapModel = {
+  weeks: Array<{ cells: MonthHeatCell[] }>;
+  monthTotalMs: number;
+  monthActiveDays: number;
+  monthChapters: number;
+  monthComics: number;
+  canGoNext: boolean;
+};
+
+export function buildMonthHeatmap(
+  days: Array<{ key: string; stat: DayStat }>,
+  year: number,
+  monthIndex: number,
+  today: Date = new Date(),
+): MonthHeatmapModel {
+  const first = new Date(year, monthIndex, 1);
+  const last = new Date(year, monthIndex + 1, 0);
+  const start = shiftDay(first, -mondayIndex(first));
+  const weekCount = Math.ceil((mondayIndex(first) + last.getDate()) / 7);
+  const todayKey = dayKey(today);
+  const byKey = new Map(days.map(({ key, stat }) => [key, stat]));
+  const model: MonthHeatmapModel = {
+    weeks: [],
+    monthTotalMs: 0,
+    monthActiveDays: 0,
+    monthChapters: 0,
+    monthComics: 0,
+    canGoNext: year * 12 + monthIndex < today.getFullYear() * 12 + today.getMonth(),
+  };
+
+  for (let week = 0; week < weekCount; week += 1) {
+    const cells: MonthHeatCell[] = [];
+    for (let weekday = 0; weekday < 7; weekday += 1) {
+      const date = shiftDay(start, week * 7 + weekday);
+      const key = dayKey(date);
+      const stat = byKey.get(key) ?? null;
+      const inMonth = date.getMonth() === monthIndex;
+      cells.push({ key, date, dayOfMonth: date.getDate(), stat, inMonth, future: key > todayKey, isToday: key === todayKey });
+      if (inMonth && stat) {
+        model.monthTotalMs += stat.ms;
+        model.monthActiveDays += Number(stat.ms > 0);
+        model.monthChapters += stat.chapters;
+        model.monthComics += stat.comics;
+      }
+    }
+    model.weeks.push({ cells });
+  }
+
+  return model;
+}
+
+export function formatHoursText(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0.0 小时";
+  if (ms < 360_000) return "< 0.1 小时";
+  return `${(ms / 3_600_000).toFixed(1)} 小时`;
+}
+
 /** 把毫秒说成人话：<1 分钟、`12 分钟`、`1.5 小时`。 */
 export function formatDuration(ms: number, { compact = false } = {}): string {
   if (!Number.isFinite(ms) || ms <= 0) return compact ? "0" : "0 分钟";

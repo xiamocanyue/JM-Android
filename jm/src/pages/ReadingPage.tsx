@@ -14,6 +14,7 @@ import type { ChapterNavItem } from "../reading/navigation";
 import { buildBidirectionalOrder, selectPreemptions } from "../reading/schedulerOrder";
 import { createReadingAdapter } from "../sources/readingAdapter";
 import type { ReadImage, ReadingAdapter } from "../sources/readingAdapter";
+import { startReadingClock } from "../stats/readingClock";
 import {
   setImmersive,
   setKeepScreenOn,
@@ -1703,6 +1704,12 @@ export default function ReadingPage(props: {
   );
 
   const rootAid = props.aid;
+  useEffect(() => {
+    if (!rootAid || !activeActivity.chapterId) return;
+    const clock = startReadingClock(rootAid, activeActivity.chapterId);
+    return () => clock.stop();
+  }, [rootAid, activeActivity.chapterId]);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
