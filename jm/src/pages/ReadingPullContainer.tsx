@@ -17,8 +17,13 @@ const BOTTOM_TOLERANCE = 24;
 const ZOOM_THRESHOLD = 1.02;
 const DOUBLE_TAP_MS = 300;
 const DOUBLE_TAP_DISTANCE = 24;
+const FLING_SAMPLE_MS = 100;
+const FLING_START_SPEED = 0.2;
+const FLING_STOP_SPEED = 0.035;
+const FLING_DECAY = Math.log(0.955) / 16.67;
 
 type Point = { x: number; y: number };
+type TouchSample = Point & { time: number };
 
 function clientPoint(event: { clientX: number; clientY: number }): Point {
   return { x: event.clientX, y: event.clientY };
@@ -66,95 +71,192 @@ function useReadingZoom(
     let touchPan: Point | null = null;
     let touchStartedOnImage = false;
     let touchHandled = false;
+    let hadMultipleTouches = false;
+    let samples: TouchSample[] = [];
+    let flingFrame: number | null = null;
+    let paintFrame: number | null = null;
+    let panDelta = { x: 0, y: 0 };
+    let pendingPinch: ReturnType<typeof pinchGeometry> | null = null;
     let mousePan: { id: number; point: Point; dragging: boolean } | null = null;
 
-    const contentLayers = () => Array.from(root.querySelectorAll<HTMLElement>("[data-reading-image-layer]"));
-    const getScrollGeometry = (scale: number) => {
-      const height = window.innerHeight;
-      const contentHeight = document.scrollingElement?.scrollHeight ?? height;
+    const measure = () => {
+      const layers = Array.from(root.querySelectorAll<HTMLElement>("[data-reading-image-layer]"));
+      const scrollY = window.scrollY;
+      const viewportHeight = window.innerHeight;
+      const contentHeight = document.scrollingElement?.scrollHeight ?? viewportHeight;
+      const { left } = root.getBoundingClientRect();
+      const viewportWidth = root.clientWidth;
       return {
-        maxScroll: Math.max(0, contentHeight - height),
-        maxVisualTop: Math.max(0, contentHeight * scale - height),
+        layers: layers.map((layer) => ({
+          layer,
+          top: (layer.parentElement?.getBoundingClientRect().top ?? 0) + scrollY,
+        })),
+        width: layers[0]?.offsetWidth ?? 0,
+        viewportWidth,
+        centerX: left + viewportWidth / 2,
+        viewportHeight,
+        contentHeight,
+        maxScroll: Math.max(0, contentHeight - viewportHeight),
       };
     };
-    const getVisualTop = (geometry: ReturnType<typeof getScrollGeometry>) => {
+    let layout: ReturnType<typeof measure> | null = null;
+    const getLayout = () => layout ??= measure();
+    const visualLimit = (geometry: ReturnType<typeof measure>, scale: number) =>
+      Math.max(0, geometry.contentHeight * scale - geometry.viewportHeight);
+    const getVisualTop = (geometry: ReturnType<typeof measure>, scale: number) => {
+      const maxVisualTop = visualLimit(geometry, scale);
       if (visualScroll?.scrollY === window.scrollY && visualScroll.maxScroll === geometry.maxScroll) {
-        return clamp(visualScroll.top, 0, geometry.maxVisualTop);
+        return clamp(visualScroll.top, 0, maxVisualTop);
       }
-      // Map the native scroll range to the zoomed range so both ends of the
-      // chapter remain reachable without changing the virtual list height.
-      return geometry.maxScroll ? (window.scrollY / geometry.maxScroll) * geometry.maxVisualTop : 0;
-    };
-    const clampX = (value: number, width: number, scale: number) => {
-      const limit = Math.max(0, (width * scale - root.clientWidth) / 2);
-      return clamp(value, -limit, limit);
+      // Keep the virtual list's native coordinates while mapping the full zoomed range.
+      return geometry.maxScroll ? (window.scrollY / geometry.maxScroll) * maxVisualTop : 0;
     };
 
-    const draw = (layers: HTMLElement[]) => {
+    const draw = (geometry: ReturnType<typeof measure>, top: number) => {
       const scale = scaleRef.current;
-      if (scale === 1) {
-        layers.forEach((layer) => layer.style.removeProperty("transform"));
-        return;
-      }
-      const width = layers[0]?.offsetWidth ?? 0;
-      if (!width) return;
-      x = clampX(x, width, scale);
       const scrollY = window.scrollY;
-      const visualTop = getVisualTop(getScrollGeometry(scale));
-      // Only the inner paint layers move. The outer lists, spacers and
-      // chapter markers keep their unscaled layout and scroll coordinates.
-      const translations = layers.map((layer) => {
-        const top = layer.parentElement?.getBoundingClientRect().top ?? 0;
-        return (top + scrollY) * (scale - 1) + scrollY - visualTop;
-      });
-      layers.forEach((layer, index) => {
-        layer.style.transform = `translate3d(${x}px, ${translations[index]}px, 0) scale(${scale})`;
-      });
+      for (const { layer, top: layerTop } of geometry.layers) {
+        if (scale === 1) layer.style.removeProperty("transform");
+        else {
+          const translateY = layerTop * (scale - 1) + scrollY - top;
+          layer.style.transform = 'translate3d(' + x + 'px, ' + translateY + 'px, 0) scale(' + scale + ')';
+        }
+      }
+    };
+
+    const position = (geometry: ReturnType<typeof measure>, scale: number, nextX: number, nextTop: number) => {
+      const maxX = Math.max(0, (geometry.width * scale - geometry.viewportWidth) / 2);
+      const maxTop = visualLimit(geometry, scale);
+      x = clamp(nextX, -maxX, maxX);
+      const top = clamp(nextTop, 0, maxTop);
+      const scrollY = maxTop ? (top / maxTop) * geometry.maxScroll : 0;
+      if (Math.abs(scrollY - window.scrollY) > 0.01) window.scrollTo({ top: scrollY, behavior: "instant" });
+      // Keep fractional visual motion even if the native scroll position rounds.
+      visualScroll = { top, scrollY: window.scrollY, maxScroll: geometry.maxScroll };
+      draw(geometry, top);
+      return { hitX: nextX !== x, hitY: nextTop !== top };
     };
 
     const zoom = (next: number, from: Point, to = from) => {
-      const layers = contentLayers();
-      const width = layers[0]?.offsetWidth ?? 0;
-      if (!width) return;
+      const geometry = getLayout();
       const previous = scaleRef.current;
       const scale = clamp(next, 1, 3);
+      if (!geometry.width && scale !== 1) return;
       const ratio = scale / previous;
-      const centerX = root.getBoundingClientRect().left + root.clientWidth / 2;
-      const previousTop = getVisualTop(getScrollGeometry(previous));
-      const geometry = getScrollGeometry(scale);
-      const top = clamp((previousTop + from.y) * ratio - to.y, 0, geometry.maxVisualTop);
-      const scrollY = geometry.maxVisualTop ? (top / geometry.maxVisualTop) * geometry.maxScroll : 0;
-      x = clampX(to.x - centerX - (from.x - centerX - x) * ratio, width, scale);
+      const top = (getVisualTop(geometry, previous) + from.y) * ratio - to.y;
+      const nextX = to.x - geometry.centerX - (from.x - geometry.centerX - x) * ratio;
       scaleRef.current = scale;
-      root.toggleAttribute("data-reading-zoomed", scale > ZOOM_THRESHOLD);
-      if (scale !== previous) setScale(scale);
-      if (Math.abs(scrollY - window.scrollY) > 0.01) window.scrollTo({ top: scrollY, behavior: "instant" });
-      // Retain fractional motion between touch events when scrollY is rounded.
-      visualScroll = { top, scrollY: window.scrollY, maxScroll: geometry.maxScroll };
-      draw(layers);
+      if ((scale > ZOOM_THRESHOLD) !== (previous > ZOOM_THRESHOLD)) {
+        root.toggleAttribute("data-reading-zoomed", scale > ZOOM_THRESHOLD);
+      }
+      // React only renders the one-decimal value shown by the reset button.
+      if (Math.round(scale * 10) !== Math.round(previous * 10) ||
+        (scale > ZOOM_THRESHOLD) !== (previous > ZOOM_THRESHOLD)) setScale(scale);
+      position(geometry, scale, nextX, top);
     };
 
-    const refreshZoom = () => {
-      if (scaleRef.current !== 1) draw(contentLayers());
+    const pan = (dx: number, dy: number) => {
+      const geometry = getLayout();
+      const scale = scaleRef.current;
+      return position(geometry, scale, x + dx, getVisualTop(geometry, scale) - dy);
     };
+    const paint = () => {
+      paintFrame = null;
+      const delta = panDelta;
+      panDelta = { x: 0, y: 0 };
+      const nextPinch = pendingPinch;
+      pendingPinch = null;
+      if (pinch && nextPinch) {
+        zoom(scaleRef.current * (nextPinch.distance / pinch.distance), pinch.center, nextPinch.center);
+        pinch = nextPinch;
+      } else if (delta.x || delta.y) {
+        pan(delta.x, delta.y);
+      } else if (scaleRef.current !== 1) {
+        const geometry = getLayout();
+        const limit = Math.max(0, (geometry.width * scaleRef.current - geometry.viewportWidth) / 2);
+        x = clamp(x, -limit, limit);
+        draw(geometry, getVisualTop(geometry, scaleRef.current));
+      }
+    };
+    const cancelPaint = () => {
+      if (paintFrame !== null) window.cancelAnimationFrame(paintFrame);
+      paintFrame = null;
+    };
+    const queuePaint = () => {
+      if (paintFrame === null && flingFrame === null) paintFrame = window.requestAnimationFrame(paint);
+    };
+    const invalidateLayout = () => {
+      layout = null;
+      if (scaleRef.current !== 1) queuePaint();
+    };
+    const onScroll = () => {
+      if (scaleRef.current !== 1 && visualScroll?.scrollY !== window.scrollY) queuePaint();
+    };
+
+    const cancelFling = () => {
+      if (flingFrame !== null) window.cancelAnimationFrame(flingFrame);
+      flingFrame = null;
+    };
+    const startFling = (end: TouchSample) => {
+      const last = samples[samples.length - 1];
+      if (hadMultipleTouches || !last || end.time - last.time > 80) return;
+      const recent = samples.filter(({ time }) => end.time - time <= FLING_SAMPLE_MS);
+      const first = recent[0];
+      // Release coordinates are stationary when the finger paused before lifting.
+      const elapsed = first ? end.time - first.time : 0;
+      if (!first || elapsed < 8) return;
+      let vx = clamp((end.x - first.x) / elapsed, -3, 3);
+      const vertical = Math.abs(end.y - first.y) >= Math.abs(end.x - first.x);
+      let vy = clamp((end.y - first.y) / elapsed * (vertical ? 1.25 : 1), -4, 4);
+      if (Math.hypot(vx, vy) < FLING_START_SPEED) return;
+      let previousTime = performance.now();
+      const step = (now: number) => {
+        const dt = Math.max(0, now - previousTime);
+        previousTime = now;
+        const decay = Math.exp(FLING_DECAY * dt);
+        const distance = Math.expm1(FLING_DECAY * dt) / FLING_DECAY;
+        const { hitX, hitY } = pan(vx * distance, vy * distance);
+        vx = hitX || Math.abs(vx * decay) < FLING_STOP_SPEED ? 0 : vx * decay;
+        vy = hitY || Math.abs(vy * decay) < FLING_STOP_SPEED ? 0 : vy * decay;
+        flingFrame = vx || vy ? window.requestAnimationFrame(step) : null;
+      };
+      flingFrame = window.requestAnimationFrame(step);
+    };
+
     const reset = () => {
+      cancelFling();
+      cancelPaint();
       cancelTap();
-      if (scaleRef.current === 1) return;
-      zoom(1, { x: window.innerWidth / 2, y: window.innerHeight / 2 });
+      samples = [];
+      touchPan = null;
+      pinch = pendingPinch = null;
+      mousePan = null;
+      panDelta = { x: 0, y: 0 };
+      layout = null;
+      if (scaleRef.current !== 1) zoom(1, { x: window.innerWidth / 2, y: window.innerHeight / 2 });
     };
     resetRef.current = reset;
     toggleZoomRef.current = (point) => {
+      cancelFling();
+      layout = null;
       zoom(scaleRef.current > 1 ? 1 : 2, point);
     };
 
     const onTouchStart = (event: TouchEvent) => {
+      layout = null;
       if (event.touches.length === 1) {
         suppressClick.current = false;
         touchHandled = false;
+        hadMultipleTouches = false;
         touchStartedOnImage = isImageTarget(event.target);
         touchPan = clientPoint(event.touches[0]);
+        samples = [{ ...touchPan, time: event.timeStamp }];
       } else if (touchStartedOnImage || isImageTarget(event.target)) {
+        cancelPaint();
+        paint();
         touchStartedOnImage = true;
+        hadMultipleTouches = true;
+        samples = [];
         cancelTap();
         touchHandled = true;
         pinch = event.touches.length === 2 ? pinchGeometry(event.touches) : null;
@@ -163,9 +265,12 @@ function useReadingZoom(
     const onTouchMove = (event: TouchEvent) => {
       if (!touchStartedOnImage) return;
       if (event.touches.length === 2) {
+        cancelFling();
         const next = pinchGeometry(event.touches);
-        if (pinch) zoom(scaleRef.current * (next.distance / pinch.distance), pinch.center, next.center);
-        pinch = next;
+        if (pinch) {
+          pendingPinch = next;
+          queuePaint();
+        } else pinch = next;
         if (event.cancelable) event.preventDefault();
         return;
       }
@@ -175,22 +280,42 @@ function useReadingZoom(
       cancelTap();
       if (scaleRef.current <= ZOOM_THRESHOLD) return;
       touchHandled = true;
-      zoom(scaleRef.current, touchPan, point);
+      panDelta.x += point.x - touchPan.x;
+      panDelta.y += point.y - touchPan.y;
       touchPan = point;
+      if (!hadMultipleTouches) {
+        const time = event.timeStamp;
+        samples = samples.filter((sample) => time - sample.time <= FLING_SAMPLE_MS);
+        samples.push({ ...point, time });
+      }
+      queuePaint();
       if (event.cancelable) event.preventDefault();
     };
     const onTouchEnd = (event: TouchEvent) => {
       if (touchHandled) {
         suppressClick.current = true;
         if (event.cancelable) event.preventDefault();
+        cancelPaint();
+        paint();
       }
       pinch = event.touches.length === 2 && touchStartedOnImage ? pinchGeometry(event.touches) : null;
       touchPan = event.touches.length === 1 ? clientPoint(event.touches[0]) : null;
-      if (event.touches.length === 0) touchStartedOnImage = false;
+      if (event.touches.length === 0) {
+        const released = event.changedTouches[0];
+        if (released && touchHandled && scaleRef.current > ZOOM_THRESHOLD) {
+          startFling({ ...clientPoint(released), time: event.timeStamp });
+        }
+        touchStartedOnImage = false;
+        samples = [];
+      }
     };
     const onTouchCancel = () => {
+      cancelFling();
+      cancelPaint();
+      paint();
       pinch = null;
       touchPan = null;
+      samples = [];
       touchStartedOnImage = false;
       touchHandled = false;
       cancelTap();
@@ -200,6 +325,7 @@ function useReadingZoom(
       if (event.pointerType !== "mouse" || event.button !== 0) return;
       suppressClick.current = false;
       if (scaleRef.current <= ZOOM_THRESHOLD || !isImageTarget(event.target)) return;
+      layout = null;
       mousePan = { id: event.pointerId, point: clientPoint(event), dragging: false };
     };
     const onPointerMove = (event: PointerEvent) => {
@@ -212,7 +338,9 @@ function useReadingZoom(
         cancelTap();
         root.setPointerCapture(event.pointerId);
       }
-      zoom(scaleRef.current, mousePan.point, point);
+      panDelta.x += point.x - mousePan.point.x;
+      panDelta.y += point.y - mousePan.point.y;
+      queuePaint();
       mousePan.point = point;
     };
     const onPointerEnd = (event: PointerEvent) => {
@@ -222,6 +350,10 @@ function useReadingZoom(
       if (!event.ctrlKey || !(event.target instanceof Element) ||
         event.target.closest(".jm-sheet-bottom, button, a, input")) return;
       event.preventDefault();
+      cancelFling();
+      cancelPaint();
+      if (panDelta.x || panDelta.y || pendingPinch) paint();
+      layout = null;
       cancelTap();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? window.innerHeight : 1;
       zoom(scaleRef.current * Math.exp(-event.deltaY * unit * 0.002), clientPoint(event));
@@ -236,12 +368,14 @@ function useReadingZoom(
       reset();
     };
 
-    const resize = new ResizeObserver(refreshZoom);
+    const resize = new ResizeObserver(invalidateLayout);
     resize.observe(root);
-    const mutations = new MutationObserver(refreshZoom);
+    const mutations = new MutationObserver(invalidateLayout);
     mutations.observe(root, { childList: true, subtree: true });
-    window.addEventListener("scroll", refreshZoom, { passive: true });
-    window.addEventListener("resize", refreshZoom);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", invalidateLayout);
+    window.addEventListener("pointerdown", cancelFling, true);
+    window.addEventListener("touchstart", cancelFling, { passive: true, capture: true });
     window.addEventListener("keydown", onKeyDown, true);
     root.addEventListener("touchstart", onTouchStart, { passive: true, capture: true });
     root.addEventListener("touchmove", onTouchMove, { passive: false, capture: true });
@@ -253,12 +387,19 @@ function useReadingZoom(
     window.addEventListener("pointercancel", onPointerEnd);
     root.addEventListener("wheel", onWheel, { passive: false });
     return () => {
+      cancelFling();
+      cancelPaint();
       cancelTap();
+      scaleRef.current = 1;
+      root.removeAttribute("data-reading-zoomed");
+      root.querySelectorAll<HTMLElement>("[data-reading-image-layer]").forEach((layer) => layer.style.removeProperty("transform"));
       resetRef.current = null;
       resize.disconnect();
       mutations.disconnect();
-      window.removeEventListener("scroll", refreshZoom);
-      window.removeEventListener("resize", refreshZoom);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", invalidateLayout);
+      window.removeEventListener("pointerdown", cancelFling, true);
+      window.removeEventListener("touchstart", cancelFling, true);
       window.removeEventListener("keydown", onKeyDown, true);
       root.removeEventListener("touchstart", onTouchStart, true);
       root.removeEventListener("touchmove", onTouchMove, true);

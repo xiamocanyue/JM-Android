@@ -488,7 +488,7 @@ export default function HomeSearchPanel(props: {
     const q = parsed.raw;
     const sort = coerceSort(searchParams.get("sort") ?? searchSortRef.current);
     if (prefill || q !== committedQueryRef.current) {
-      if (adapter.numericShortcut && parsed.jmId) {
+      if (adapter.numericShortcut && parsed.jmId && !location.state?.searchReturnBack) {
         recordQuery(`JM${parsed.jmId}`);
         props.onOpenComic(parsed.jmId, { fromPath: "/home/home?search=1", replace: true });
         return;
@@ -656,7 +656,10 @@ export default function HomeSearchPanel(props: {
     if (closingRef.current) return;
     closingRef.current = true;
     queryInputRef.current?.blur();
-    if (location.state?.searchFromHome) navigate(-1);
+    if (location.state?.returnTo) {
+      if (location.state.searchReturnBack) navigate(-1);
+      else navigate(location.state.returnTo, { replace: true });
+    } else if (location.state?.searchFromHome) navigate(-1);
     else setSearchParams({}, { replace: true });
   }, [location.state, navigate, setSearchParams]);
   const closePanelRef = useRef(closePanel);

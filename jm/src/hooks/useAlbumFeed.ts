@@ -22,8 +22,9 @@ export function parseAlbumPage(data: {
     name?: string;
     title?: string;
     album_name?: string;
-    author?: string;
+    author?: string | string[];
     author_name?: string;
+    authors?: string[];
     coverUrl?: string;
   }>;
   total?: number | string;
@@ -39,7 +40,7 @@ export function parseAlbumPage(data: {
     items.push({
       aid,
       title: firstText(row.name, row.title, row.album_name) || `${fallbackTitle} ${aid}`,
-      author: firstText(row.author, row.author_name),
+      author: firstText(row.author, row.author_name, [row.author, row.authors].flat().filter((value): value is string => typeof value === "string").join("、")),
       coverUrl: firstText(row.coverUrl) || undefined,
     });
   }

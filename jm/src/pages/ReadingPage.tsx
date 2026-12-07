@@ -1867,7 +1867,7 @@ export default function ReadingPage(props: {
           handleOpenChapter(toNavigationId(nextChapter.id), formatChapterTitle(nextChapter));
         }
       }}
-      resetKey={props.chapterId + "-" + (continuousReading ? "continuous" : "single")}
+      resetKey={props.aid + "-" + props.chapterId + "-" + (continuousReading ? "continuous" : "single")}
     >
       <div className="mx-auto flex w-full min-w-0 max-w-[900px] flex-col gap-4">
         <ReadingPageMenu

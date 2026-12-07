@@ -7,7 +7,8 @@
  * from the API when that is possible, and the row falls back to its AID offline.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Play } from "lucide-react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { ArrowLeft, Loader2, Play } from "lucide-react";
 
 import type { Session } from "../auth/session";
 import AlbumFeedSkeleton from "../components/AlbumFeedSkeleton";
@@ -21,6 +22,7 @@ import { refreshCachedAlbums } from "../cache/cachedAlbums";
 import { getImgBase } from "../config/endpoints";
 import { useLongPress } from "../hooks/useLongPress";
 import { usePersistedViewMode, type ViewMode } from "../hooks/usePersistedViewMode";
+import { registerBackHandler } from "../platform/shell";
 import { getReadProgress } from "../reading/progress";
 import { readStorage, writeStorage } from "../utils/storage";
 
@@ -224,6 +226,12 @@ export default function CachedPage(props: {
     startPage?: number,
   ) => void;
 }) {
+  const navigate = useNavigate();
+  const fromSettings = useLocation().state?.fromSettings === true;
+  const goBack = useCallback(() => {
+    if (fromSettings) navigate(-1);
+    else navigate("/home/settings", { replace: true });
+  }, [fromSettings, navigate]);
   const [viewMode, setViewMode] = usePersistedViewMode(viewKey);
   const [sortMode, setSortMode] = useState<CachedSort>(() => {
     const v = readStorage(sortKey);
@@ -421,9 +429,18 @@ export default function CachedPage(props: {
   };
 
   const pendingDeleteBusy = pendingDelete ? !!deleting[pendingDelete.aid] : false;
+  useEffect(() => registerBackHandler(() => {
+    if (!pendingDelete) goBack();
+    else if (!pendingDeleteBusy) setPendingDelete(null);
+    return true;
+  }), [goBack, pendingDelete, pendingDeleteBusy]);
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
+      <button type="button" onClick={goBack} className="inline-flex min-h-10 items-center gap-1.5 self-start rounded-md px-1 text-sm font-medium text-zinc-700 hover:text-zinc-900">
+        <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+        返回设置
+      </button>
       <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-zinc-200 bg-surface p-3 shadow-sm">
         <div className="font-mono text-[11px] tracking-wide text-zinc-500">
           已缓存 · {rows.length} 个本子 · 共 {formatBytes(totalBytes)}

@@ -32,19 +32,23 @@ const ComicDetailPage = lazy(() => import("./pages/ComicDetailPage"));
 const ReadingPage = lazy(() => import("./pages/ReadingPage"));
 const LoginPage = lazy(() => import("./pages/LoginPage"));
 const FavoritesPage = lazy(() => import("./pages/FavoritesPage"));
+const FollowingPage = lazy(() => import("./pages/FollowingPage"));
 const CachedPage = lazy(() => import("./pages/CachedPage"));
 const DailyPage = lazy(() => import("./pages/DailyPage"));
 const ReadingHeatmapPage = lazy(() => import("./pages/ReadingHeatmapPage"));
 const HistoryPage = lazy(() => import("./pages/HistoryPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const SharedListsPage = lazy(() => import("./pages/SharedListsPage"));
 
 type HomeSub =
   | "home"
   | "favorites"
+  | "following"
   | "cached"
   | "daily"
   | "heatmap"
   | "history"
+  | "shared"
   | "settings";
 
 type ReadingState = {
@@ -92,10 +96,12 @@ function extractDailyId(data: any): string {
 function normalizeHomeSub(value?: string): HomeSub {
   switch (value) {
     case "favorites":
+    case "following":
     case "cached":
     case "daily":
     case "heatmap":
     case "history":
+    case "shared":
     case "settings":
     case "home":
       return value;
@@ -108,6 +114,8 @@ function homeTitle(sub: HomeSub) {
   switch (sub) {
     case "favorites":
       return "在线收藏";
+    case "following":
+      return "作者关注";
     case "cached":
       return "已缓存";
     case "daily":
@@ -116,6 +124,8 @@ function homeTitle(sub: HomeSub) {
       return "阅读热力图";
     case "history":
       return "浏览记录";
+    case "shared":
+      return "他人分享";
     case "settings":
       return "设置";
     default:
@@ -273,6 +283,7 @@ function HomeLayout(props: {
                   path="favorites"
                   element={<FavoritesRoute session={props.session} onAuthExpired={props.onAuthExpired} />}
                 />
+                <Route path="following" element={<FollowingRoute session={props.session} onAuthExpired={props.onAuthExpired} />} />
                 <Route
                   path="cached"
                   element={<CachedRoute session={props.session} />}
@@ -288,6 +299,7 @@ function HomeLayout(props: {
                   }
                 />
                 <Route path="heatmap" element={<ReadingHeatmapPage />} />
+                <Route path="shared" element={<SharedListsPage session={props.session} />} />
                 <Route path="category_rank" element={<Navigate to="/home/home" replace />} />
                 <Route
                   path="history"
@@ -361,6 +373,12 @@ function FavoritesRoute(props: { session: Session; onAuthExpired: () => Promise<
       onOpenReader={openReader}
     />
   );
+}
+
+function FollowingRoute(props: { session: Session; onAuthExpired: () => Promise<boolean> }) {
+  const navigate = useNavigate();
+  const openComic = (aid: string) => navigate("/detail/" + aid, { state: { fromPath: "/home/following", historyBack: true } });
+  return <FollowingPage {...props} onOpenComic={openComic} />;
 }
 
 function CachedRoute(props: { session: Session }) {

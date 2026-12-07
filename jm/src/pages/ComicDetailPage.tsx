@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import useSWR from "swr";
 import { ArrowLeft, Download, FolderDown, Loader2, MoreHorizontal, X } from "lucide-react";
 
-import { loadSession, type Session } from "../auth/session";
+import { isAccountSession, loadSession, type Session } from "../auth/session";
 import { actionErrorText, isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import { refreshCachedAlbums } from "../cache/cachedAlbums";
 import { isKnownFavorite, parseFavoriteFlag, recordFavoriteIds, setFavoriteId, subscribeFavoriteIds } from "../cache/favoriteIds";
@@ -41,7 +41,9 @@ import Loading from "../components/Loading";
 import CoverImage from "../components/CoverImage";
 import Modal from "../components/Modal";
 import { favoriteFeedRevision, parseAlbumPage } from "../hooks/useAlbumFeed";
-import { saveAlbumTagsCache } from "../recommend/favoriteRecommend";
+import { getFollowedAuthors, normalizeAuthorKey, subscribeFollowedAuthors, toggleFollowAuthor } from "../follow/followedAuthors";
+import { recordFavoriteAlbumMeta, removeFavoriteAlbumMeta, saveAlbumTagsCache } from "../recommend/favoriteRecommend";
+import { updateSharedAlbumTitle } from "../share/sharedLists";
 
 type Album = {
   id: string | number;
@@ -232,6 +234,10 @@ export default function ComicDetailPage(props: {
   onOpenReader: (target: ReadingTarget, startPage?: number) => void;
 }) {
   const uid = String(props.session.user.uid).trim();
+  const followUid = isAccountSession(props.session) ? uid : "guest";
+  const [, refreshFollowed] = useState(0);
+  useLayoutEffect(() => subscribeFollowedAuthors(() => refreshFollowed((revision) => revision + 1)), []);
+  const followedKeys = new Set(getFollowedAuthors(followUid).map(({ name }) => normalizeAuthorKey(name)));
   const cookiesRef = useRef(props.session.cookies);
   cookiesRef.current = props.session.cookies;
   // The adapter normalises the album into the shape the rest of this screen
@@ -427,12 +433,22 @@ export default function ComicDetailPage(props: {
   }, [favSheetOpen, loadFavoriteFolders]);
 
   const title = album?.name ?? `漫画 ${props.aid}`;
+  const albumName = album?.name;
+  const aid = props.aid;
+  useEffect(() => {
+    if (albumName?.trim()) updateSharedAlbumTitle(aid, albumName);
+  }, [aid, albumName]);
   const authorText = useMemo(() => toText(album?.author), [album?.author]);
   const authorList = useMemo(() => normalizeAuthorList(album?.author), [album?.author]);
   const tags = useMemo(() => (Array.isArray(album?.tags) ? album!.tags! : []), [album]);
   useEffect(() => {
-    if (album && tags.length > 0) saveAlbumTagsCache(rootAid, tags);
-  }, [album, rootAid, tags]);
+    if (!album) return;
+    const knownTags = Array.isArray(album.tags) ? tags : undefined;
+    if (followUid !== "guest" && isFavorite) {
+      recordFavoriteAlbumMeta(uid, [{ aid: rootAid, author: authorList, tags: knownTags }]);
+    }
+    if (knownTags) saveAlbumTagsCache(rootAid, knownTags, followUid);
+  }, [album, authorList, followUid, isFavorite, rootAid, tags, uid]);
   const singleChapterId = useMemo(() => {
     if (!isSingle) return "";
     return toNavigationId(chapters[0]?.id) || rootAid;
@@ -561,9 +577,16 @@ export default function ComicDetailPage(props: {
 
   const updateFavorite = useCallback((favorited: boolean) => {
     setFavoriteId(uid, rootAid, favorited, favoriteAids);
+    if (followUid !== "guest") {
+      if (favorited) {
+        recordFavoriteAlbumMeta(uid, [{ aid: rootAid, author: authorList, tags: Array.isArray(album?.tags) ? tags : undefined }]);
+      } else {
+        for (const aid of new Set(favoriteAids)) removeFavoriteAlbumMeta(uid, aid);
+      }
+    }
     favoriteFeedRevision.current += 1;
     void mutate((current) => current ? { ...current, is_favorite: favorited } : current, { revalidate: false });
-  }, [favoriteAids, mutate, rootAid, uid]);
+  }, [album, authorList, favoriteAids, followUid, mutate, rootAid, tags, uid]);
 
   /**
    * Saves the album into the chosen favourites folder.
@@ -1405,16 +1428,30 @@ export default function ComicDetailPage(props: {
                 <div className="mb-3 text-sm font-medium text-zinc-900">作者</div>
                 <div className="flex flex-wrap items-center gap-2 text-sm text-zinc-700">
                   {authorList.length ? (
-                    authorList.map((name) => (
-                      <button
-                        key={name}
-                        type="button"
-                        className="rounded-pill bg-zinc-50 px-2.5 py-1 text-[11px] font-medium text-zinc-600 hover:text-zinc-900"
-                        onClick={() => props.onOpenSearch(name)}
-                      >
-                        {name}
-                      </button>
-                    ))
+                    authorList.map((name) => {
+                      const followed = followedKeys.has(normalizeAuthorKey(name));
+                      return (
+                        <span key={name} className="inline-flex max-w-full items-center overflow-hidden rounded-pill border border-zinc-200 bg-zinc-50 text-[11px]">
+                          <button
+                            type="button"
+                            title={name}
+                            className="min-w-0 max-w-[160px] truncate px-2.5 py-1 font-medium text-zinc-700 hover:text-zinc-900"
+                            onClick={() => props.onOpenSearch(name)}
+                          >{name}</button>
+                          <button
+                            type="button"
+                            aria-pressed={followed}
+                            aria-label={(followed ? "取消关注 " : "关注 ") + name}
+                            className={"shrink-0 whitespace-nowrap border-l border-zinc-200 px-2.5 py-1 " +
+                              (followed ? "bg-accent/[0.15] font-medium text-accent" : "text-zinc-600 hover:text-zinc-900")}
+                            onClick={() => {
+                              const ok = toggleFollowAuthor(followUid, name, getImgBase() + "/media/albums/" + props.aid + "_3x4.jpg");
+                              showToast({ ok, text: ok ? (followed ? "已取消关注 " : "已关注 ") + name : "无法保存关注" });
+                            }}
+                          >{followed ? "✓ 已关注" : "+ 关注"}</button>
+                        </span>
+                      );
+                    })
                   ) : (
                     <span className="text-zinc-500">—</span>
                   )}

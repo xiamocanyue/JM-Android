@@ -4,7 +4,7 @@ import CoverImage from "./CoverImage";
 export default function AlbumGridCard({ aid, title, author, coverUrl, favorited, onOpen }: {
   aid: string;
   title: string;
-  author: string;
+  author: string | null;
   coverUrl?: string;
   favorited?: boolean;
   onOpen: () => void;
@@ -30,7 +30,7 @@ export default function AlbumGridCard({ aid, title, author, coverUrl, favorited,
         </span>
       </span>
       <span className="line-clamp-2 h-9 text-[13px] font-medium leading-[18px] text-zinc-900">{title}</span>
-      <span className="w-full truncate text-xs leading-4 text-zinc-500">{author || "未知作者"}</span>
+      {author !== null ? <span className="w-full truncate text-xs leading-4 text-zinc-500">{author || "未知作者"}</span> : null}
     </button>
   );
 }

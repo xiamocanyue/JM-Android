@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { CheckSquare, FolderInput, Loader2, RefreshCw, Square, Trash2, X } from "lucide-react";
+import { CheckSquare, FolderInput, Loader2, RefreshCw, Share2, Square, Trash2, X } from "lucide-react";
 
 import { loadSession, type Session } from "../auth/session";
 import { isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
@@ -14,9 +14,11 @@ import CoverImage from "../components/CoverImage";
 import ListViewToggle from "../components/ListViewToggle";
 import Modal from "../components/Modal";
 import PullRefreshContainer from "../components/PullRefreshContainer";
+import ShareTextDialog from "../components/ShareTextDialog";
 import { useToast } from "../components/Toast";
 import VirtualGrid from "../components/VirtualGrid";
 import { getImgBase } from "../config/endpoints";
+import { recordFavoriteAlbumMeta, removeFavoriteAlbumMeta } from "../recommend/favoriteRecommend";
 import { favoriteFeedRevision, parseAlbumPage, useAlbumFeed, type AlbumEntry, type AlbumFeedSnapshot } from "../hooks/useAlbumFeed";
 import { useLongPress } from "../hooks/useLongPress";
 import { usePersistedViewMode, type ViewMode } from "../hooks/usePersistedViewMode";
@@ -40,6 +42,8 @@ type FavoritesProps = {
 };
 
 const smallButton = "h-9 shrink-0 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60";
+const batchButton = "inline-flex h-9 w-full items-center justify-center gap-1 rounded-pill px-2 text-xs whitespace-nowrap disabled:opacity-60";
+const defaultFolder = { id: "0", name: "默认" };
 const favoriteSortOptions = [
   { value: "mr", label: "按收藏" },
   { value: "mp", label: "按更新" },
@@ -244,12 +248,14 @@ function FavoriteFolder(props: FavoritesProps & {
       page: String(page), sort: favoriteSort, folderId: favoriteFolderId, cookies: loadSession()?.cookies ?? cookiesRef.current,
     }), "收藏");
     recordFavoriteIds(sessionUid, result.items.map((item) => item.aid));
+    recordFavoriteAlbumMeta(sessionUid, result.items.map(({ aid, author }) => ({ aid, author })));
     return result;
   }, [favoriteFolderId, favoriteSort, sessionUid]);
   const { feed, busy, failure, refresh, loadMore, retry, remove, reloadFolders } =
     useAlbumFeed(fetchPage, props.onAuthExpired, position?.feed);
   const favorites = feed.buffer.slice(0, feed.limit);
   const favoriteFolders = feed.folders ?? (props.folderCache.current?.sessionUid === sessionUid ? props.folderCache.current.folders : []);
+  const folders = [defaultFolder, ...favoriteFolders];
   const latestFeed = useRef({ feed, revision: favoriteFeedRevision.current });
   const scrollY = useRef(position?.scrollY ?? 0);
 
@@ -316,11 +322,17 @@ function FavoriteFolder(props: FavoritesProps & {
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; failed: number } | null>(null);
   const [batchError, setBatchError] = useState("");
   const [movePanelOpen, setMovePanelOpen] = useState(false);
+  const [sharing, setSharing] = useState(false);
   const [selectAllBusy, setSelectAllBusy] = useState(false);
   const { showToast } = useToast();
 
   const batchLocked = batchBusy || selectAllBusy;
-  const modalOpen = creating || !!pendingDelete;
+  const modalOpen = creating || !!pendingDelete || sharing;
+  const shareAlbums = useMemo(() => {
+    if (!sharing) return [];
+    const titles = new Map(feed.buffer.map(({ aid, title }) => [aid, title]));
+    return [...selected].map((aid) => ({ aid, title: titles.get(aid) }));
+  }, [feed.buffer, selected, sharing]);
 
   const formatChapterTitle = (c: { id: string | number; sort?: string | number; name?: string }) =>
     `第${c.sort ?? "?"}话${c.name ? `：${c.name}` : ""}`;
@@ -407,6 +419,7 @@ function FavoriteFolder(props: FavoritesProps & {
         const { aid } = pendingDelete.item;
         await invoke("api_favorite_toggle", { aid, cookies: cookiesRef.current });
         setFavoriteId(sessionUid, aid, false);
+        removeFavoriteAlbumMeta(sessionUid, aid);
         favoriteFeedRevision.current += 1;
         remove(new Set([aid]));
         setPendingDelete(null);
@@ -545,6 +558,7 @@ function FavoriteFolder(props: FavoritesProps & {
     await runBatch("取消收藏", async (aid) => {
       await invoke("api_favorite_toggle", { aid, cookies: cookiesRef.current });
       setFavoriteId(sessionUid, aid, false);
+      removeFavoriteAlbumMeta(sessionUid, aid);
     }, true);
   };
 
@@ -566,7 +580,7 @@ function FavoriteFolder(props: FavoritesProps & {
 
       <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-zinc-200 bg-surface p-3 shadow-sm">
         <div className="flex min-w-0 gap-2 overflow-x-auto pb-1" aria-label="收藏夹">
-          {[{ id: "0", name: "默认" }, ...favoriteFolders].map((folder) => (
+          {folders.map((folder) => (
             <FolderPill
               key={folder.id}
               folder={folder}
@@ -662,34 +676,44 @@ function FavoriteFolder(props: FavoritesProps & {
               </button>
             </div>
 
-            <div className="mt-2 flex flex-wrap items-center gap-2">
+            <div className="mt-2 grid grid-cols-3 gap-2">
               <button
                 type="button"
                 data-batch-move
-                className="inline-flex h-9 items-center gap-1 rounded-pill bg-zinc-900 px-3.5 text-[13px] font-medium text-white hover:bg-zinc-800 disabled:opacity-60"
+                className={batchButton + " bg-zinc-900 font-medium text-white hover:bg-zinc-800"}
                 onClick={() => setMovePanelOpen((v) => !v)}
                 disabled={batchLocked || selectedCount === 0}
               >
-                <FolderInput className="h-4 w-4" />
-                移动到收藏夹
+                <FolderInput className="h-4 w-4 shrink-0" aria-hidden="true" />
+                移入夹
+              </button>
+              <button
+                type="button"
+                data-batch-share
+                className={batchButton + " border border-zinc-300 hover:bg-zinc-50"}
+                onClick={() => setSharing(true)}
+                disabled={batchLocked || selectedCount === 0}
+              >
+                <Share2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                分享
               </button>
               <button
                 type="button"
                 data-batch-unfavorite
-                className="inline-flex h-9 items-center gap-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] text-red-600 hover:bg-zinc-50 disabled:opacity-60"
+                className={batchButton + " border border-zinc-300 text-red-600 hover:bg-zinc-50"}
                 onClick={() => void batchUnfavorite()}
                 disabled={batchLocked || selectedCount === 0}
               >
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                 取消收藏
               </button>
-              {batchBusy && batchProgress ? (
-                <span className="text-xs text-zinc-600" data-batch-progress>
-                  正在处理 {batchProgress.done}/{batchProgress.total}
-                  {batchProgress.failed ? ` · 失败 ${batchProgress.failed}` : ""}
-                </span>
-              ) : null}
             </div>
+            {batchBusy && batchProgress ? (
+              <p className="mt-2 text-xs text-zinc-600" data-batch-progress>
+                正在处理 {batchProgress.done}/{batchProgress.total}
+                {batchProgress.failed ? ` · 失败 ${batchProgress.failed}` : ""}
+              </p>
+            ) : null}
 
             {movePanelOpen ? (
               <div className="mt-3 rounded-md border border-zinc-200 bg-white p-3" data-batch-move-panel>
@@ -772,6 +796,13 @@ function FavoriteFolder(props: FavoritesProps & {
         onRetry={() => void retry()}
       />
       <BackToTopButton />
+      {sharing ? (
+        <ShareTextDialog
+          name={folders.find(({ id }) => id === favoriteFolderId)?.name ?? defaultFolder.name}
+          albums={shareAlbums}
+          onClose={() => setSharing(false)}
+        />
+      ) : null}
       {creating ? (
         <Modal
           label="新建收藏夹"

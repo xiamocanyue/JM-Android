@@ -18,27 +18,29 @@ pub fn descramble_image_bytes(bytes: &[u8], num: i64) -> Result<(Vec<u8>, ImageF
     descramble_image_bytes_with_cancel(bytes, num, None)
 }
 
-/// Reassembles one page. `num <= 1` means the page was stored unscrambled and is
-/// handed back untouched. Scrambled pages become quality-85 JPEGs, except that
-/// PNGs with transparent pixels stay PNGs.
+/// Reassembles one page. GIFs and pages with `num <= 1` pass through unchanged.
+/// Scrambled pages become quality-85 JPEGs, except that PNGs with transparent
+/// pixels stay PNGs.
 pub fn descramble_image_bytes_with_cancel(
     bytes: &[u8],
     num: i64,
     cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<u8>, ImageFormat), String> {
+    let fmt_in = image::guess_format(bytes).ok();
+    if fmt_in == Some(ImageFormat::Gif) {
+        return Ok((bytes.to_vec(), ImageFormat::Gif));
+    }
     if num <= 1 {
-        let fmt = image::guess_format(bytes).unwrap_or(ImageFormat::Jpeg);
-        return Ok((bytes.to_vec(), fmt));
+        return Ok((bytes.to_vec(), fmt_in.unwrap_or(ImageFormat::Jpeg)));
     }
 
-    let fmt_in = image::guess_format(bytes).unwrap_or(ImageFormat::Jpeg);
     let img = image::load_from_memory(bytes).map_err(|e| format!("decode image failed: {e}"))?;
 
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let num_u32 = num as u32;
     if num_u32 <= 1 || h == 0 || w == 0 {
-        return Ok((bytes.to_vec(), fmt_in));
+        return Ok((bytes.to_vec(), fmt_in.unwrap_or(ImageFormat::Jpeg)));
     }
 
     // Equal strips, with the remainder belonging to the *last* stored strip — which
@@ -87,7 +89,7 @@ pub fn descramble_image_bytes_with_cancel(
     }
 
     let mut out_bytes = Vec::new();
-    if fmt_in == ImageFormat::Png && has_transparency(&out_rgba) {
+    if fmt_in == Some(ImageFormat::Png) && has_transparency(&out_rgba) {
         image::DynamicImage::ImageRgba8(out_rgba)
             .write_to(&mut Cursor::new(&mut out_bytes), ImageFormat::Png)
             .map_err(|e| format!("encode image failed: {e}"))?;
@@ -216,6 +218,33 @@ mod tests {
             let (out, fmt) = descramble_image_bytes(&png, num).expect("passthrough");
             assert_eq!(fmt, ImageFormat::Png);
             assert_eq!(out, png, "num={num} must not re-encode the page");
+        }
+    }
+
+    #[test]
+    fn gif_is_passed_through_even_with_multiple_strips() {
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for color in [Rgba([255, 0, 0, 255]), Rgba([0, 0, 255, 255])] {
+                let frame = image::Frame::new(RgbaImage::from_pixel(4, 12, color));
+                encoder.encode_frame(frame).expect("encode GIF frame");
+            }
+        }
+
+        let (out, fmt) = descramble_image_bytes(&gif, 10).expect("passthrough GIF");
+        assert_eq!(fmt, ImageFormat::Gif);
+        assert_eq!(out, gif);
+    }
+
+    #[test]
+    fn unscrambled_webp_is_passed_through_untouched() {
+        let original = RgbaImage::from_pixel(3, 5, Rgba([10, 20, 30, 128]));
+        let webp = encode(DynamicImage::ImageRgba8(original), ImageFormat::WebP);
+        for num in [-1, 0, 1] {
+            let (out, fmt) = descramble_image_bytes(&webp, num).expect("passthrough WebP");
+            assert_eq!(fmt, ImageFormat::WebP);
+            assert_eq!(out, webp);
         }
     }
 

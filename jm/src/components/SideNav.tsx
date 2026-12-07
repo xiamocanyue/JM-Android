@@ -1,11 +1,11 @@
 import type { ReactNode } from "react";
 import { Link, NavLink, useLocation } from "react-router-dom";
-import { CalendarCheck, Clock, HardDriveDownload, Heart, Home, Settings } from "lucide-react";
+import { CalendarCheck, Clock, Heart, Home, Settings, Users } from "lucide-react";
 
 const NAV_ITEMS = [
   { to: "/home/home", label: "首页", mobileLabel: "首页", Icon: Home },
   { to: "/home/favorites", label: "在线收藏", mobileLabel: "收藏", Icon: Heart },
-  { to: "/home/cached", label: "已缓存", mobileLabel: "缓存", Icon: HardDriveDownload },
+  { to: "/home/following", label: "作者关注", mobileLabel: "关注", Icon: Users },
   { to: "/home/history", label: "浏览记录", mobileLabel: "记录", Icon: Clock },
   { to: "/home/daily", label: "签到", Icon: CalendarCheck },
   { to: "/home/settings", label: "设置", mobileLabel: "我的", Icon: Settings },
@@ -30,7 +30,7 @@ function MobileBottomNav() {
           const active =
             (to === "/home/home" ? pathname === to : pathname.startsWith(to)) ||
             (to === "/home/settings" &&
-              (pathname.startsWith("/home/daily") || pathname.startsWith("/home/heatmap")));
+              (pathname.startsWith("/home/daily") || pathname.startsWith("/home/heatmap") || pathname.startsWith("/home/cached") || pathname === "/home/shared"));
 
           return (
             <Link
@@ -63,6 +63,7 @@ export default function SideNav(props: {
   user?: { username: string; uid: unknown; level?: number; levelName?: string };
 }) {
   const variant = props.variant ?? "sidebar";
+  const { pathname } = useLocation();
 
   if (variant === "bottom") {
     return <MobileBottomNav />;
@@ -79,7 +80,14 @@ export default function SideNav(props: {
       <Section title="导航">
         <div className="flex flex-col gap-2 text-sm">
           {NAV_ITEMS.map(({ to, label, mobileLabel, Icon }) => (
-            <NavLink key={to} to={to} replace={Boolean(mobileLabel)} end={to === "/home/home"} className={navLinkClass}>
+            <NavLink
+              key={to}
+              to={to}
+              replace={Boolean(mobileLabel)}
+              end={to === "/home/home"}
+              className={({ isActive }) => navLinkClass({ isActive: isActive || (to === "/home/settings" && pathname === "/home/shared") })}
+              aria-current={to === "/home/settings" && pathname === "/home/shared" ? "page" : undefined}
+            >
               <span className="flex items-center gap-2 leading-none">
                 <Icon className="h-4 w-4" />
                 {label}

@@ -73,9 +73,12 @@ export function createJmSearchAdapter(): SearchAdapter {
         page: String(page),
         cookies,
       });
+      const rawTotal: unknown = data?.total;
+      const total = typeof rawTotal === "number" || (typeof rawTotal === "string" && rawTotal.trim())
+        ? Number(rawTotal) : NaN;
       return {
         list: Array.isArray(data?.content) ? data.content : [],
-        total: typeof data?.total === "number" ? data.total : null,
+        total: Number.isFinite(total) && total >= 0 ? total : null,
       };
     },
 

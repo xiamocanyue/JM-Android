@@ -321,6 +321,30 @@ mod tests {
     }
 
     #[test]
+    fn re_encodes_the_first_gif_frame_as_jpeg() {
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for color in [image::Rgba([240, 0, 0, 255]), image::Rgba([0, 0, 240, 255])] {
+                let frame = image::Frame::new(image::RgbaImage::from_pixel(12, 8, color));
+                encoder.encode_frame(frame).expect("encode GIF frame");
+            }
+        }
+
+        let (jpeg, w, h) = to_jpeg(gif, Some(ImageFormat::Gif)).expect("transcode GIF");
+        assert_eq!((w, h), (12, 8));
+        assert_eq!(jpeg_size(&jpeg), Some((12, 8, 3)));
+        let decoded = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+            .expect("decode JPEG")
+            .into_rgb8();
+        let [r, _, b] = decoded.get_pixel(0, 0).0;
+        assert!(
+            r > 200 && b < 40,
+            "expected red first frame, got red={r}, blue={b}"
+        );
+    }
+
+    #[test]
     fn re_encodes_non_jpeg_input() {
         let mut png = Vec::new();
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(12, 8));

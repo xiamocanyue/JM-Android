@@ -36,6 +36,7 @@ static JM_API_BASES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static JM_API_BASE_INDEX: AtomicUsize = AtomicUsize::new(0);
 static LAST_AUTO_DOMAIN_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
 static READ_PROGRESS_DB: OnceLock<Result<sled::Db, String>> = OnceLock::new();
+static READ_PROGRESS_BACKUP_LOCK: Mutex<()> = Mutex::new(());
 static READ_CACHE_CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 static READ_CACHE_STATS_LOCK: Mutex<()> = Mutex::new(());
 static READ_CACHE_WRITES_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
@@ -59,6 +60,7 @@ const AUTO_DOMAIN_REFRESH_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 const LOG_ROTATE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_ROTATE_FILES: usize = 3;
 const DEFAULT_READ_CACHE_MAX_MB: u64 = 1024;
+const READ_PROGRESS_PREFS_FILE: &str = "jm-user-prefs.json";
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const COVER_CACHE_SUBDIR: &str = "cover";
 const READ_CACHE_TRIM_WRITE_INTERVAL: usize = 16;
@@ -272,6 +274,13 @@ struct ComicExtraEntry {
 #[serde(rename_all = "camelCase")]
 struct ExportResult {
     path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportResult {
+    extra_json: Option<String>,
+    has_progress_db: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,6 +626,9 @@ fn read_progress_db() -> Result<sled::Db, String> {
         let data_dir = resolve_data_dir()?;
         let path = data_dir.join("read-progress.sled");
         let import_dir = data_dir.join("read-progress.import");
+        let _backup_guard = READ_PROGRESS_BACKUP_LOCK
+            .lock()
+            .map_err(|e| format!("lock read progress backup failed: {e}"))?;
         if import_dir.exists() {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -708,34 +720,84 @@ fn read_comic_extra_tree() -> Result<sled::Tree, String> {
         .map_err(|e| format!("open comic extra tree failed: {e}"))
 }
 
-fn export_read_progress_zip(path: &std::path::Path) -> Result<(), String> {
-    let data_dir = resolve_data_dir()?;
+fn export_read_progress_zip(
+    path: &std::path::Path,
+    data_dir: &std::path::Path,
+    db: Option<&sled::Db>,
+    extra_json: Option<&str>,
+) -> Result<(), String> {
     let db_dir = data_dir.join("read-progress.sled");
-    if !db_dir.exists() {
+    let has_progress_db = db_dir.is_dir();
+    let extra_json = extra_json.filter(|json| !json.is_empty());
+    if !has_progress_db && extra_json.is_none() {
         return Err("read progress db not found".to_string());
     }
 
-    if let Some(Ok(db)) = READ_PROGRESS_DB.get() {
-        let _ = db.flush();
+    if let Some(db) = db.filter(|_| has_progress_db) {
+        db.flush()
+            .map_err(|e| format!("flush read progress db failed: {e}"))?;
+        // Windows locks the live sled files. Archive a closed copy of the trees.
+        let staging_dir = data_dir.join("read-progress.export.tmp");
+        if staging_dir.exists() {
+            std::fs::remove_dir_all(&staging_dir)
+                .map_err(|e| format!("remove old export staging dir failed: {e}"))?;
+        }
+        std::fs::create_dir(&staging_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let snapshot_dir = staging_dir.join("read-progress.sled");
+        let result = copy_read_progress_db(db, &snapshot_dir)
+            .and_then(|()| write_read_progress_zip(path, Some(&snapshot_dir), extra_json));
+        let cleanup = std::fs::remove_dir_all(&staging_dir)
+            .map_err(|e| format!("remove export staging dir failed: {e}"));
+        return result.and(cleanup);
     }
 
+    write_read_progress_zip(path, has_progress_db.then_some(db_dir.as_path()), extra_json)
+}
+
+fn copy_read_progress_db(source: &sled::Db, path: &std::path::Path) -> Result<(), String> {
+    let snapshot = sled::open(path).map_err(|e| format!("open export database failed: {e}"))?;
+    for name in source.tree_names() {
+        let source_tree = source
+            .open_tree(&name)
+            .map_err(|e| format!("open source tree failed: {e}"))?;
+        let target_tree = snapshot
+            .open_tree(&name)
+            .map_err(|e| format!("open export tree failed: {e}"))?;
+        for entry in source_tree.iter() {
+            let (key, value) = entry.map_err(|e| format!("read source tree failed: {e}"))?;
+            target_tree
+                .insert(key, value)
+                .map_err(|e| format!("write export tree failed: {e}"))?;
+        }
+    }
+    snapshot.flush().map_err(|e| format!("flush export database failed: {e}"))?;
+    Ok(())
+}
+
+fn write_read_progress_zip(
+    path: &std::path::Path,
+    db_dir: Option<&std::path::Path>,
+    extra_json: Option<&str>,
+) -> Result<(), String> {
     let file =
         std::fs::File::create(path).map_err(|e| format!("create export file failed: {e}"))?;
     let mut zip = zip::ZipWriter::new(file);
     let options =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
-    let mut stack = vec![db_dir.clone()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = Vec::new();
+    if let Some(db_dir) = db_dir {
+        stack.push((db_dir.to_path_buf(), "read-progress.sled".to_string()));
+    }
+    while let Some((dir, prefix)) = stack.pop() {
         for entry in std::fs::read_dir(&dir).map_err(|e| format!("read dir failed: {e}"))? {
             let entry = entry.map_err(|e| format!("read dir entry failed: {e}"))?;
             let path = entry.path();
-            let rel = path.strip_prefix(&data_dir).unwrap_or(&path);
-            let name = rel.to_string_lossy().replace('\\', "/");
+            let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
             if path.is_dir() {
                 zip.add_directory(format!("{name}/"), options)
                     .map_err(|e| format!("zip add dir failed: {e}"))?;
-                stack.push(path);
+                stack.push((path, name));
             } else {
                 zip.start_file(name, options)
                     .map_err(|e| format!("zip start file failed: {e}"))?;
@@ -747,32 +809,98 @@ fn export_read_progress_zip(path: &std::path::Path) -> Result<(), String> {
         }
     }
 
+    if let Some(json) = extra_json {
+        zip.start_file(READ_PROGRESS_PREFS_FILE, options)
+            .map_err(|e| format!("zip start user prefs failed: {e}"))?;
+        zip.write_all(json.as_bytes())
+            .map_err(|e| format!("zip write user prefs failed: {e}"))?;
+    }
+
     zip.finish()
         .map_err(|e| format!("zip finish failed: {e}"))?;
     Ok(())
 }
 
-fn import_read_progress_zip(path: &std::path::Path) -> Result<(), String> {
-    let data_dir = resolve_data_dir()?;
-    let import_dir = data_dir.join("read-progress.import");
-    if import_dir.exists() {
-        std::fs::remove_dir_all(&import_dir)
-            .map_err(|e| format!("remove old import dir failed: {e}"))?;
-    }
-    std::fs::create_dir_all(&import_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-
+fn import_read_progress_zip(
+    path: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<ImportResult, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open import file failed: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("open zip failed: {e}"))?;
+    let archive = zip::ZipArchive::new(file).map_err(|e| format!("open zip failed: {e}"))?;
+    let _backup_guard = READ_PROGRESS_BACKUP_LOCK
+        .lock()
+        .map_err(|e| format!("lock read progress backup failed: {e}"))?;
+    let import_dir = data_dir.join("read-progress.import");
+    // Startup only applies the final directory, so an interrupted extraction is safe.
+    let staging_dir = data_dir.join("read-progress.import.tmp");
+    if staging_dir.exists() {
+        std::fs::remove_dir_all(&staging_dir)
+            .map_err(|e| format!("remove old import staging dir failed: {e}"))?;
+    }
+    std::fs::create_dir(&staging_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+
+    let result = (|| {
+        let result = extract_read_progress_zip(archive, &staging_dir)?;
+        if import_dir.exists() {
+            std::fs::remove_dir_all(&import_dir)
+                .map_err(|e| format!("remove old import dir failed: {e}"))?;
+        }
+        if result.has_progress_db {
+            std::fs::rename(&staging_dir, &import_dir)
+                .map_err(|e| format!("stage read progress import failed: {e}"))?;
+        } else {
+            std::fs::remove_dir_all(&staging_dir)
+                .map_err(|e| format!("remove import staging dir failed: {e}"))?;
+        }
+        Ok(result)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+    result
+}
+
+fn extract_read_progress_zip(
+    mut archive: zip::ZipArchive<std::fs::File>,
+    staging_dir: &std::path::Path,
+) -> Result<ImportResult, String> {
+    use std::io::Read as _;
+    use std::path::Path;
+
+    let mut extra_json = None;
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
             .map_err(|e| format!("zip entry failed: {e}"))?;
-        let name = file.name().to_string();
-        if name.is_empty() {
+        // ZIP paths can come from Windows even if this build runs on Android.
+        let name = file.name().replace('\\', "/");
+        let name = name.trim_start_matches("./");
+        if name.starts_with('/')
+            || name.split('/').any(|part| {
+                part == ".."
+                    || part.contains([':', '\0'])
+                    || (part != "." && part.ends_with(['.', ' ']))
+            })
+        {
             continue;
         }
-        let out_path = import_dir.join(name);
-        if file.name().ends_with('/') {
+        let is_dir = name.ends_with('/');
+        let rel = Path::new(name);
+        if rel == Path::new(READ_PROGRESS_PREFS_FILE) {
+            if !is_dir {
+                let mut json = String::new();
+                file.read_to_string(&mut json)
+                    .map_err(|e| format!("read user prefs failed: {e}"))?;
+                extra_json = Some(json);
+            }
+            continue;
+        }
+        let rel = rel.strip_prefix("read-progress.sled").unwrap_or(rel);
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = staging_dir.join(rel);
+        if is_dir {
             std::fs::create_dir_all(&out_path).map_err(|e| format!("mkdir failed: {e}"))?;
         } else {
             if let Some(parent) = out_path.parent() {
@@ -783,7 +911,11 @@ fn import_read_progress_zip(path: &std::path::Path) -> Result<(), String> {
             std::io::copy(&mut file, &mut out).map_err(|e| format!("write file failed: {e}"))?;
         }
     }
-    Ok(())
+    Ok(ImportResult {
+        extra_json,
+        // Sled's log file must exist at the root of the staged database.
+        has_progress_db: staging_dir.join("db").is_file(),
+    })
 }
 
 fn load_config_from_disk() -> AppConfig {
@@ -1660,7 +1792,10 @@ async fn api_read_progress_list() -> Result<Vec<ReadProgressEntry>, String> {
 }
 
 #[tauri::command]
-async fn api_read_progress_export(path: Option<String>) -> Result<ExportResult, String> {
+async fn api_read_progress_export(
+    path: Option<String>,
+    extra_json: Option<String>,
+) -> Result<ExportResult, String> {
     let data_dir = resolve_data_dir()?;
     let export_path = if let Some(p) = path {
         let trimmed = p.trim();
@@ -1687,21 +1822,24 @@ async fn api_read_progress_export(path: Option<String>) -> Result<ExportResult, 
     if let Some(parent) = export_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
-    export_read_progress_zip(&export_path)?;
+    let _backup_guard = READ_PROGRESS_BACKUP_LOCK
+        .lock()
+        .map_err(|e| format!("lock read progress backup failed: {e}"))?;
+    let db = READ_PROGRESS_DB.get().and_then(|db| db.as_ref().ok());
+    export_read_progress_zip(&export_path, &data_dir, db, extra_json.as_deref())?;
     Ok(ExportResult {
         path: export_path.to_string_lossy().to_string(),
     })
 }
 
 #[tauri::command]
-async fn api_read_progress_import(path: String) -> Result<(), String> {
+async fn api_read_progress_import(path: String) -> Result<ImportResult, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("导入路径不能为空".to_string());
     }
     let p = std::path::PathBuf::from(trimmed);
-    import_read_progress_zip(&p)?;
-    Ok(())
+    import_read_progress_zip(&p, &resolve_data_dir()?)
 }
 
 #[tauri::command]
@@ -2443,6 +2581,137 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    const TEST_USER_PREFS: &str = r#"{"followedAuthors":["作者"],"blockedTags":["标签"]}"#;
+
+    #[test]
+    fn read_progress_zip_round_trip_restores_sled_and_user_prefs() {
+        let source = TestCacheDir::new("progress-source");
+        let destination = TestCacheDir::new("progress-destination");
+        let db = sled::open(source.0.join("read-progress.sled")).unwrap();
+        db.open_tree("read_progress")
+            .unwrap()
+            .insert(b"album", &b"page 7"[..])
+            .unwrap();
+        db.open_tree("comic_extra")
+            .unwrap()
+            .insert(b"album", &vec![7u8; 16_384][..])
+            .unwrap();
+        let zip_path = source.0.join("backup.zip");
+        export_read_progress_zip(&zip_path, &source.0, Some(&db), Some(TEST_USER_PREFS)).unwrap();
+        assert!(!source.0.join("read-progress.export.tmp").exists());
+
+        let result = import_read_progress_zip(&zip_path, &destination.0).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            serde_json::json!({"extraJson": TEST_USER_PREFS, "hasProgressDb": true})
+        );
+        let imported = destination.0.join("read-progress.import");
+        assert!(imported.join("db").is_file());
+        assert!(!imported.join("read-progress.sled").exists());
+        assert!(!imported.join(READ_PROGRESS_PREFS_FILE).exists());
+
+        let restored_path = destination.0.join("read-progress.sled");
+        std::fs::rename(imported, &restored_path).unwrap();
+        let restored = sled::open(restored_path).unwrap();
+        let tree = restored.open_tree("read_progress").unwrap();
+        assert_eq!(tree.get(b"album").unwrap().unwrap().as_ref(), b"page 7");
+        assert_eq!(restored.checksum().unwrap(), db.checksum().unwrap());
+    }
+
+    #[test]
+    fn read_progress_import_accepts_legacy_archives_with_or_without_sled_prefix() {
+        let root = TestCacheDir::new("progress-legacy");
+        let db_dir = root.0.join("read-progress.sled");
+        std::fs::create_dir(&db_dir).unwrap();
+        std::fs::write(db_dir.join("db"), b"legacy db").unwrap();
+        let zip_path = root.0.join("legacy.zip");
+        export_read_progress_zip(&zip_path, &root.0, None, None).unwrap();
+
+        let result = import_read_progress_zip(&zip_path, &root.0).unwrap();
+        assert!(result.extra_json.is_none());
+        assert!(result.has_progress_db);
+        let imported_db = root.0.join("read-progress.import/db");
+        assert_eq!(std::fs::read(&imported_db).unwrap(), b"legacy db");
+
+        write_test_backup_zip(&zip_path, &[("db", b"flat legacy db")]);
+        let result = import_read_progress_zip(&zip_path, &root.0).unwrap();
+        assert!(result.extra_json.is_none());
+        assert!(result.has_progress_db);
+        assert_eq!(std::fs::read(imported_db).unwrap(), b"flat legacy db");
+    }
+
+    #[test]
+    fn user_prefs_only_zip_leaves_no_pending_progress_import() {
+        let source = TestCacheDir::new("prefs-source");
+        let destination = TestCacheDir::new("prefs-destination");
+        let zip_path = source.0.join("prefs.zip");
+        assert!(export_read_progress_zip(&zip_path, &source.0, None, Some("")).is_err());
+        export_read_progress_zip(&zip_path, &source.0, None, Some(TEST_USER_PREFS)).unwrap();
+
+        let existing_db = destination.0.join("read-progress.sled");
+        std::fs::create_dir(&existing_db).unwrap();
+        std::fs::write(existing_db.join("db"), b"existing progress").unwrap();
+        let result = import_read_progress_zip(&zip_path, &destination.0).unwrap();
+        assert_eq!(result.extra_json.as_deref(), Some(TEST_USER_PREFS));
+        assert!(!result.has_progress_db);
+        assert!(!destination.0.join("read-progress.import").exists());
+        assert!(!destination.0.join("read-progress.import.tmp").exists());
+        assert_eq!(
+            std::fs::read(existing_db.join("db")).unwrap(),
+            b"existing progress"
+        );
+    }
+
+    #[test]
+    fn read_progress_import_skips_unsafe_paths_and_accepts_dot_prefixed_prefs() {
+        let root = TestCacheDir::new("progress-paths");
+        let zip_path = root.0.join("prefs.zip");
+        write_test_backup_zip(
+            &zip_path,
+            &[
+                ("../escaped", b"unsafe"),
+                ("read-progress.sled/../db", b"unsafe"),
+                ("..\\escaped", b"unsafe"),
+                ("/db", b"unsafe"),
+                ("read-progress.sled/C:/db", b"unsafe"),
+                ("./jm-user-prefs.json", TEST_USER_PREFS.as_bytes()),
+            ],
+        );
+
+        let result = import_read_progress_zip(&zip_path, &root.0).unwrap();
+        assert_eq!(result.extra_json.as_deref(), Some(TEST_USER_PREFS));
+        assert!(!result.has_progress_db);
+        assert!(!root.0.join("escaped").exists());
+        assert!(!root.0.join("read-progress.import").exists());
+    }
+
+    #[test]
+    fn read_progress_import_keeps_previous_backup_if_extraction_fails() {
+        let root = TestCacheDir::new("progress-failed-import");
+        let pending = root.0.join("read-progress.import");
+        std::fs::create_dir(&pending).unwrap();
+        std::fs::write(pending.join("db"), b"previous backup").unwrap();
+        let zip_path = root.0.join("invalid.zip");
+        write_test_backup_zip(
+            &zip_path,
+            &[("db", b"new backup"), (READ_PROGRESS_PREFS_FILE, b"\xff")],
+        );
+
+        assert!(import_read_progress_zip(&zip_path, &root.0).is_err());
+        assert_eq!(std::fs::read(pending.join("db")).unwrap(), b"previous backup");
+        assert!(!root.0.join("read-progress.import.tmp").exists());
+    }
+
+    fn write_test_backup_zip(path: &std::path::Path, files: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for &(name, contents) in files {
+            zip.start_file(name, zip::write::FileOptions::default())
+                .unwrap();
+            zip.write_all(contents).unwrap();
+        }
+        zip.finish().unwrap();
     }
 
     #[test]
@@ -3986,6 +4255,7 @@ fn mime_from_format(fmt: ImageFormat) -> &'static str {
         ImageFormat::Jpeg => "image/jpeg",
         ImageFormat::Png => "image/png",
         ImageFormat::WebP => "image/webp",
+        ImageFormat::Gif => "image/gif",
         _ => "application/octet-stream",
     }
 }
@@ -4046,6 +4316,7 @@ fn mime_from_path(path: &std::path::Path) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
         _ => "application/octet-stream",
     }
 }
@@ -4218,7 +4489,7 @@ async fn api_image_descramble_file(
     let out_dir = read_dir.join(sanitize_path_component(aid.as_deref().unwrap_or("unknown")));
 
     let key = md5_hex(&format!("{url}|{num}"));
-    for ext in ["jpg", "png"] {
+    for ext in ["jpg", "png", "webp", "gif"] {
         let cached = out_dir.join(format!("{key}.{ext}"));
         if cached.exists() {
             logd!(
@@ -4279,6 +4550,8 @@ async fn api_image_descramble_file(
     let ext = match fmt {
         ImageFormat::Jpeg => "jpg",
         ImageFormat::Png => "png",
+        ImageFormat::WebP => "webp",
+        ImageFormat::Gif => "gif",
         _ => "bin",
     };
 

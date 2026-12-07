@@ -60,6 +60,10 @@ pub const SCRAMBLE_421926: i64 = 421_926;
 /// * 2 + 2`, where `x` is 10 below `SCRAMBLE_421926` and 8 from there on. `0` means
 /// the page is stored unscrambled.
 pub fn segmentation_num(chapter_id: i64, scramble_id: i64, picture_name: &str) -> i64 {
+    let path = picture_name.split(['?', '#']).next().unwrap_or(picture_name);
+    if path.to_ascii_lowercase().ends_with(".gif") {
+        return 0;
+    }
     if chapter_id < scramble_id {
         return 0;
     }
@@ -232,6 +236,23 @@ mod tests {
             * 2
             + 2;
         assert_ne!(with_suffix, segmentation_num(chapter, SCRAMBLE_220980, "00001.webp"));
+    }
+
+    #[test]
+    fn gif_pages_are_never_scrambled() {
+        for name in [
+            "00001.gif",
+            "00001.GIF",
+            "https://cdn.example.com/00001.Gif?next=/00002.jpg#page",
+            "00001.gif#page",
+        ] {
+            assert_eq!(segmentation_num(250_000, SCRAMBLE_220980, name), 0);
+            assert_eq!(segmentation_num(1_474_506, SCRAMBLE_220980, name), 0);
+        }
+        assert_eq!(
+            segmentation_num(250_000, SCRAMBLE_220980, "00001.jpg?file=00002.gif"),
+            10
+        );
     }
 
     #[test]
