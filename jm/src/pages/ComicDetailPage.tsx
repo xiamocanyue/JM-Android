@@ -1676,7 +1676,7 @@ export default function ComicDetailPage(props: {
       {coverPreviewOpen && coverUrl ? (
         <Modal
           label="封面预览"
-          className="w-[min(92vw,720px)] max-w-none overflow-hidden rounded-xl bg-zinc-950 shadow-xl"
+          className="w-[min(92vw,720px)] max-w-none overflow-hidden rounded-xl bg-black shadow-xl"
           onClose={() => setCoverPreviewOpen(false)}
         >
           <div className="relative">

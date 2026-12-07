@@ -1,6 +1,6 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { CheckSquare, FolderInput, Loader2, RefreshCw, Share2, Square, Trash2, X } from "lucide-react";
+import { CheckSquare, FolderInput, Loader2, RefreshCw, Share2, Square, Trash2 } from "lucide-react";
 
 import { loadSession, type Session } from "../auth/session";
 import { isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
@@ -22,7 +22,9 @@ import { recordFavoriteAlbumMeta, removeFavoriteAlbumMeta } from "../recommend/f
 import { favoriteFeedRevision, parseAlbumPage, useAlbumFeed, type AlbumEntry, type AlbumFeedSnapshot } from "../hooks/useAlbumFeed";
 import { useLongPress } from "../hooks/useLongPress";
 import { usePersistedViewMode, type ViewMode } from "../hooks/usePersistedViewMode";
+import { registerBackHandler } from "../platform/shell";
 import { getAllReadProgress, type ReadProgress } from "../reading/progress";
+import type { SharedAlbumItem } from "../share/sharedLists";
 
 type FavoriteSort = "mr" | "mp";
 type Folder = { id: string; name: string };
@@ -42,6 +44,7 @@ type FavoritesProps = {
 };
 
 const smallButton = "h-9 shrink-0 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60";
+const batchSelectButton = "h-7 whitespace-nowrap rounded-md border border-zinc-200 bg-surface px-1.5 text-xs hover:bg-zinc-50 disabled:opacity-60";
 const batchButton = "inline-flex h-9 w-full items-center justify-center gap-1 rounded-pill px-2 text-xs whitespace-nowrap disabled:opacity-60";
 const defaultFolder = { id: "0", name: "默认" };
 const favoriteSortOptions = [
@@ -322,17 +325,12 @@ function FavoriteFolder(props: FavoritesProps & {
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; failed: number } | null>(null);
   const [batchError, setBatchError] = useState("");
   const [movePanelOpen, setMovePanelOpen] = useState(false);
-  const [sharing, setSharing] = useState(false);
+  const [shareAlbums, setShareAlbums] = useState<SharedAlbumItem[] | null>(null);
   const [selectAllBusy, setSelectAllBusy] = useState(false);
   const { showToast } = useToast();
 
   const batchLocked = batchBusy || selectAllBusy;
-  const modalOpen = creating || !!pendingDelete || sharing;
-  const shareAlbums = useMemo(() => {
-    if (!sharing) return [];
-    const titles = new Map(feed.buffer.map(({ aid, title }) => [aid, title]));
-    return [...selected].map((aid) => ({ aid, title: titles.get(aid) }));
-  }, [feed.buffer, selected, sharing]);
+  const modalOpen = creating || !!pendingDelete || movePanelOpen || !!shareAlbums;
 
   const formatChapterTitle = (c: { id: string | number; sort?: string | number; name?: string }) =>
     `第${c.sort ?? "?"}话${c.name ? `：${c.name}` : ""}`;
@@ -374,11 +372,11 @@ function FavoriteFolder(props: FavoritesProps & {
   };
 
 
-  const closeCreate = () => {
+  const closeCreate = useCallback(() => {
     setCreating(false);
     setNewFolderName("");
     setCreateError("");
-  };
+  }, []);
 
   const addFolder = async () => {
     const name = newFolderName.trim();
@@ -435,13 +433,24 @@ function FavoriteFolder(props: FavoritesProps & {
     }
   };
 
-  const exitBatch = () => {
+  const exitBatch = useCallback(() => {
     setBatchMode(false);
     setSelected(new Set());
     setBatchProgress(null);
     setBatchError("");
     setMovePanelOpen(false);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!batchMode || shareAlbums || pendingDelete) return;
+    return registerBackHandler(() => {
+      if (batchLocked || dialogBusy) return true;
+      if (creating) closeCreate();
+      else if (movePanelOpen) setMovePanelOpen(false);
+      else exitBatch();
+      return true;
+    });
+  }, [batchLocked, batchMode, closeCreate, creating, dialogBusy, exitBatch, movePanelOpen, pendingDelete, shareAlbums]);
 
   const loadedAids = favorites.map((item) => item.aid);
   const selectedCount = selected.size;
@@ -527,10 +536,9 @@ function FavoriteFolder(props: FavoritesProps & {
         setBatchProgress({ done: index + 1, total: aids.length, failed: failed.size });
       }
       setSelected(failed);
-      setMovePanelOpen(false);
       if (failed.size < aids.length) {
         if (removesItems) remove(new Set(aids.filter((aid) => !failed.has(aid))));
-        await refreshList();
+        await refresh();
       }
       showToast({
         ok: failed.size === 0,
@@ -546,6 +554,7 @@ function FavoriteFolder(props: FavoritesProps & {
 
   const batchMove = async (folderId: string, folderName: string) => {
     const { invoke } = await import("@tauri-apps/api/core");
+    setMovePanelOpen(false);
     await runBatch(
       `移动到「${folderName}」`,
       (aid) => invoke("api_favorite_folder_move", { aid, folderId, cookies: cookiesRef.current }),
@@ -570,9 +579,14 @@ function FavoriteFolder(props: FavoritesProps & {
   };
 
   const deleteFolder = pendingDelete && "folder" in pendingDelete ? pendingDelete.folder : null;
+  const batchPadding = batchError ? "pb-48 md:pb-44" : "pb-36 md:pb-32";
 
   return (
-    <PullRefreshContainer onRefresh={refreshList} disabled={batchMode || modalOpen || dialogBusy} className="flex min-w-0 flex-col gap-3">
+    <PullRefreshContainer
+      onRefresh={refreshList}
+      disabled={batchMode || modalOpen || dialogBusy}
+      className={`flex min-w-0 flex-col gap-3 ${batchMode ? batchPadding : ""}`}
+    >
       <div className="font-mono text-[11px] tracking-wide text-zinc-500">
         在线收藏 · 已加载 {favorites.length}{feed.total === null ? " 条" : ` / 共 ${feed.total} 条`}
         {!batchMode ? <span className="ml-2 font-sans tracking-normal">长按卡片或收藏夹可管理</span> : null}
@@ -612,16 +626,18 @@ function FavoriteFolder(props: FavoritesProps & {
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-pill border border-zinc-300 px-2.5 text-xs hover:bg-zinc-50 disabled:opacity-60"
-            data-batch-toggle
-            disabled={batchLocked || dialogBusy}
-            onClick={() => (batchMode ? exitBatch() : setBatchMode(true))}
-          >
-            {batchMode ? <X className="h-3.5 w-3.5" /> : <CheckSquare className="h-3.5 w-3.5" />}
-            {batchMode ? "退出批量" : "批量整理"}
-          </button>
+          {!batchMode ? (
+            <button
+              type="button"
+              className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-pill border border-zinc-300 px-2.5 text-xs hover:bg-zinc-50 disabled:opacity-60"
+              data-batch-toggle
+              disabled={dialogBusy}
+              onClick={() => setBatchMode(true)}
+            >
+              <CheckSquare className="h-3.5 w-3.5" aria-hidden="true" />
+              批量整理
+            </button>
+          ) : null}
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
             <button
               type="button"
@@ -638,121 +654,14 @@ function FavoriteFolder(props: FavoritesProps & {
         </div>
 
         {batchMode ? (
-          <div className="rounded-md border border-zinc-900/20 bg-zinc-50 p-3" data-batch-bar>
-            <div className="flex flex-wrap items-center gap-2 text-sm">
-              <span className="font-medium text-zinc-900">已选 {selectedCount} 个</span>
-              <button
-                type="button"
-                className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs hover:bg-zinc-50 disabled:opacity-60"
-                onClick={toggleLoaded}
-                disabled={batchLocked || loadedAids.length === 0}
-              >
-                {allLoadedSelected ? "取消已加载" : "全选已加载"}
-              </button>
-              <button
-                type="button"
-                className="inline-flex h-8 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-xs hover:bg-zinc-50 disabled:opacity-60"
-                onClick={() => void selectWholeFolder()}
-                disabled={batchLocked}
-              >
-                {selectAllBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                全选该收藏夹（所有页）
-              </button>
-              <button
-                type="button"
-                className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs hover:bg-zinc-50 disabled:opacity-60"
-                onClick={invertLoaded}
-                disabled={batchLocked || loadedAids.length === 0}
-              >
-                反选已加载
-              </button>
-              <button
-                type="button"
-                className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs hover:bg-zinc-50 disabled:opacity-60"
-                onClick={() => setSelected(new Set())}
-                disabled={batchLocked || selectedCount === 0}
-              >
-                清空选择
-              </button>
-            </div>
-
-            <div className="mt-2 grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                data-batch-move
-                className={batchButton + " bg-zinc-900 font-medium text-white hover:bg-zinc-800"}
-                onClick={() => setMovePanelOpen((v) => !v)}
-                disabled={batchLocked || selectedCount === 0}
-              >
-                <FolderInput className="h-4 w-4 shrink-0" aria-hidden="true" />
-                移入夹
-              </button>
-              <button
-                type="button"
-                data-batch-share
-                className={batchButton + " border border-zinc-300 hover:bg-zinc-50"}
-                onClick={() => setSharing(true)}
-                disabled={batchLocked || selectedCount === 0}
-              >
-                <Share2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                分享
-              </button>
-              <button
-                type="button"
-                data-batch-unfavorite
-                className={batchButton + " border border-zinc-300 text-red-600 hover:bg-zinc-50"}
-                onClick={() => void batchUnfavorite()}
-                disabled={batchLocked || selectedCount === 0}
-              >
-                <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                取消收藏
-              </button>
-            </div>
-            {batchBusy && batchProgress ? (
-              <p className="mt-2 text-xs text-zinc-600" data-batch-progress>
-                正在处理 {batchProgress.done}/{batchProgress.total}
-                {batchProgress.failed ? ` · 失败 ${batchProgress.failed}` : ""}
-              </p>
-            ) : null}
-
-            {movePanelOpen ? (
-              <div className="mt-3 rounded-md border border-zinc-200 bg-white p-3" data-batch-move-panel>
-                <div className="mb-2 text-sm font-medium text-zinc-900">
-                  把选中的 {selectedCount} 个本子移动到：
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {favoriteFolders.length === 0 ? (
-                    <div className="text-sm text-zinc-500">还没有其它收藏夹，先建一个。</div>
-                  ) : null}
-                  {favoriteFolders.map((folder) => (
-                    <button
-                      key={folder.id}
-                      type="button"
-                      className="inline-flex h-8 items-center gap-1 rounded-pill border border-zinc-300 px-3.5 text-[13px] text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
-                      data-batch-move-target={folder.id}
-                      onClick={() => void batchMove(folder.id, folder.name)}
-                      disabled={batchLocked || folder.id === favoriteFolderId}
-                      title={folder.id === favoriteFolderId ? "已经在这个收藏夹里" : undefined}
-                    >
-                      {folder.name}
-                      {folder.id === favoriteFolderId ? (
-                        <span className="text-xs text-zinc-400">（当前）</span>
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-                <button type="button" className={smallButton} onClick={() => setCreating(true)} disabled={batchLocked || dialogBusy}>
-                  + 新建
-                </button>
-              </div>
-            ) : null}
-
-            {batchError ? (
-              <div className="mt-2 rounded-md border border-zinc-200 bg-white p-2 text-xs text-red-600">
-                {batchError}
-              </div>
-            ) : null}
-          </div>
+          <button
+            type="button"
+            className="self-start rounded-md px-2 py-1 text-xs text-zinc-600 hover:bg-zinc-50 disabled:opacity-60"
+            onClick={() => void selectWholeFolder()}
+            disabled={batchLocked || dialogBusy}
+          >
+            全选该收藏夹（所有页）
+          </button>
         ) : null}
 
         {actionError ? <div role="alert" className="text-sm text-red-600">{actionError}</div> : null}
@@ -795,12 +704,114 @@ function FavoriteFolder(props: FavoritesProps & {
         onMore={() => void loadMore()}
         onRetry={() => void retry()}
       />
-      <BackToTopButton />
-      {sharing ? (
+      {!batchMode ? <BackToTopButton /> : (
+        <div className="pointer-events-none fixed bottom-[calc(var(--safe-area-bottom,0px)+5.25rem)] left-0 right-0 z-30 px-4 md:bottom-4">
+          <div className="glass glass-nav pointer-events-auto mx-auto max-w-[900px] rounded-2xl border border-zinc-200 p-3 shadow-lg" data-batch-bar>
+            <div className="flex flex-wrap items-center gap-1 text-xs">
+              <span className="mr-1 whitespace-nowrap font-medium text-zinc-900">已选 {selectedCount} 个</span>
+              <button type="button" className={batchSelectButton} onClick={toggleLoaded} disabled={batchLocked || loadedAids.length === 0}>
+                {allLoadedSelected ? "取消已加载" : "全选已加载"}
+              </button>
+              <button type="button" className={batchSelectButton} onClick={invertLoaded} disabled={batchLocked || loadedAids.length === 0}>
+                反选
+              </button>
+              <button type="button" className={batchSelectButton} onClick={() => setSelected(new Set())} disabled={batchLocked || selectedCount === 0}>
+                清空
+              </button>
+              <button type="button" className={batchSelectButton} onClick={exitBatch} disabled={batchLocked || dialogBusy}>
+                退出
+              </button>
+            </div>
+
+            <div className="mt-2 grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                data-batch-move
+                className={batchButton + " bg-zinc-900 font-medium text-white hover:bg-zinc-800"}
+                onClick={() => setMovePanelOpen(true)}
+                disabled={batchLocked || selectedCount === 0}
+              >
+                <FolderInput className="h-4 w-4 shrink-0" aria-hidden="true" />
+                移入夹
+              </button>
+              <button
+                type="button"
+                data-batch-share
+                className={batchButton + " border border-zinc-300 hover:bg-zinc-50"}
+                onClick={() => setShareAlbums([...selected].map((aid) => ({ aid })))}
+                disabled={batchLocked || selectedCount === 0}
+              >
+                <Share2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                分享
+              </button>
+              <button
+                type="button"
+                data-batch-unfavorite
+                className={batchButton + " border border-zinc-300 text-red-600 hover:bg-zinc-50"}
+                onClick={() => void batchUnfavorite()}
+                disabled={batchLocked || selectedCount === 0}
+              >
+                <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                取消收藏
+              </button>
+            </div>
+            {selectAllBusy ? (
+              <p role="status" className="mt-2 flex items-center gap-1 text-xs text-zinc-600">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> 正在选择所有页…
+              </p>
+            ) : null}
+            {batchBusy && batchProgress ? (
+              <p role="status" className="mt-2 text-xs text-zinc-600" data-batch-progress>
+                正在处理 {batchProgress.done}/{batchProgress.total}
+                {batchProgress.failed ? ` · 失败 ${batchProgress.failed}` : ""}
+              </p>
+            ) : null}
+            {batchError ? (
+              <p role="alert" className="mt-2 max-h-12 overflow-auto break-words rounded-md border border-zinc-200 bg-surface p-2 text-xs text-red-600">
+                {batchError}
+              </p>
+            ) : null}
+          </div>
+        </div>
+      )}
+      {movePanelOpen && !creating ? (
+        <Modal
+          label="移入收藏夹"
+          className="w-[calc(100%_-_2rem)] max-w-sm rounded-xl border border-zinc-200 bg-surface text-zinc-900 shadow-xl"
+          onClose={() => setMovePanelOpen(false)}
+        >
+          <div className="space-y-3 p-5" data-batch-move-panel>
+            <h2 className="text-base font-semibold">移入收藏夹</h2>
+            <p className="text-sm text-zinc-600">选择 {selectedCount} 部作品要移入的收藏夹</p>
+            <div className="flex max-h-[40dvh] flex-wrap gap-2 overflow-y-auto">
+              {favoriteFolders.length === 0 ? (
+                <p className="text-sm text-zinc-500">还没有其它收藏夹，先建一个。</p>
+              ) : null}
+              {favoriteFolders.map((folder) => (
+                <button
+                  key={folder.id}
+                  type="button"
+                  className="min-h-9 max-w-full break-words rounded-pill border border-zinc-300 px-3.5 py-1 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
+                  data-batch-move-target={folder.id}
+                  onClick={() => void batchMove(folder.id, folder.name)}
+                  disabled={batchLocked || dialogBusy || folder.id === favoriteFolderId}
+                >
+                  {folder.name}{folder.id === favoriteFolderId ? "（当前）" : ""}
+                </button>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className={smallButton} onClick={() => setCreating(true)} disabled={dialogBusy}>+ 新建</button>
+              <button type="button" className={smallButton} onClick={() => setMovePanelOpen(false)}>取消</button>
+            </div>
+          </div>
+        </Modal>
+      ) : null}
+      {shareAlbums ? (
         <ShareTextDialog
           name={folders.find(({ id }) => id === favoriteFolderId)?.name ?? defaultFolder.name}
           albums={shareAlbums}
-          onClose={() => setSharing(false)}
+          onClose={() => setShareAlbums(null)}
         />
       ) : null}
       {creating ? (

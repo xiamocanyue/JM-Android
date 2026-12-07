@@ -119,12 +119,19 @@ export default function SharedListsPage({ session }: { session: Session }) {
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [name, setName] = useState("");
   const [raw, setRaw] = useState("");
+  const [pasteMessage, setPasteMessage] = useState("");
   const [viewMode, setViewMode] = usePersistedViewMode("jm_view_shared");
   const booklistStrip = useRef<HTMLDivElement>(null);
+  const shareInput = useRef<HTMLTextAreaElement>(null);
   const [, refreshFavoriteBadges] = useState(0);
   const current = lists.find(({ id }) => id === selectedId) ?? lists[0];
   const currentId = current?.id;
   const favoriteAids = new Set(uid ? current?.albums.filter(({ aid }) => isKnownFavorite(uid, [aid]) === true).map(({ aid }) => aid) : []);
+  const importing = dialog?.type === "import";
+  const importContent = importing && raw.trim() ? parseShareText(raw, name) : null;
+  const albumCount = importContent?.albums.length ?? 0;
+  const pendingCount = importContent?.pendingNames.length ?? 0;
+  const canImport = albumCount + pendingCount > 0;
 
   useLayoutEffect(() => {
     const refresh = () => setLists(getSharedBooklists());
@@ -176,15 +183,32 @@ export default function SharedListsPage({ session }: { session: Session }) {
   const openImport = () => {
     setName("");
     setRaw("");
+    setPasteMessage("");
     setDialog({ type: "import" });
   };
-  const saveImport = () => {
-    const content = parseShareText(raw, name);
-    if (!content.albums.length && !content.pendingNames.length) {
-      showToast({ ok: false, text: "未找到可导入的作品号或名称" });
-      return;
+  const pasteShareText = async () => {
+    const field = shareInput.current;
+    if (!field) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (shareInput.current !== field) return;
+      if (text.trim()) {
+        setRaw(text);
+        setPasteMessage("");
+      } else {
+        setPasteMessage("剪贴板为空");
+      }
+    } catch {
+      if (shareInput.current === field) {
+        setPasteMessage("无法自动读取剪贴板，请长按输入框手动粘贴");
+      }
+    } finally {
+      if (shareInput.current === field) field.focus();
     }
-    const list = addSharedBooklist(content);
+  };
+  const saveImport = () => {
+    if (!importContent || !canImport) return;
+    const list = addSharedBooklist(importContent);
     if (list) {
       setSelectedId(list.id);
       setDialog(null);
@@ -282,21 +306,42 @@ export default function SharedListsPage({ session }: { session: Session }) {
         />
       )}
 
-      {dialog?.type === "import" ? (
-        <Modal label="导入他人分享" className={modalClass} onClose={() => setDialog(null)}>
+      {importing ? (
+        <Modal label="导入他人分享" className={modalClass} onClose={() => setDialog(null)} initialFocusRef={shareInput}>
           <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); saveImport(); }}>
             <h2 className="text-base font-semibold">导入他人分享</h2>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="share-import-text" className="text-sm">分享文本</label>
+                <button type="button" className="h-7 rounded-pill border border-zinc-300 px-3 text-xs hover:bg-zinc-50" onClick={() => void pasteShareText()}>粘贴</button>
+              </div>
+              <textarea
+                id="share-import-text"
+                ref={shareInput}
+                autoFocus
+                value={raw}
+                onChange={(event) => {
+                  setRaw(event.currentTarget.value);
+                  setPasteMessage("");
+                }}
+                rows={7}
+                className={inputClass + " py-2"}
+                placeholder={"#JM分享|合集名称\n420686\n512345\n待搜索的作品名"}
+              />
+              <div aria-live="polite" className="space-y-1 text-xs text-zinc-600">
+                {importContent ? (
+                  <p>{canImport ? `已识别 ${albumCount} 部作品${pendingCount ? ` · ${pendingCount} 条待搜索名称` : ""}` : "暂未识别到有效内容"}</p>
+                ) : null}
+                {pasteMessage ? <p>{pasteMessage}</p> : null}
+              </div>
+            </div>
             <label className="block space-y-1 text-sm">
               <span>书单名称（选填）</span>
-              <input value={name} onChange={(event) => setName(event.currentTarget.value)} className={inputClass + " h-10"} />
-            </label>
-            <label className="block space-y-1 text-sm">
-              <span>分享文本</span>
-              <textarea value={raw} onChange={(event) => setRaw(event.currentTarget.value)} rows={7} className={inputClass + " py-2"} placeholder={"#JM分享|书单名称\n420686 作品名\n另一部作品的名称"} />
+              <input value={name} onChange={(event) => setName(event.currentTarget.value)} placeholder="留空将自动使用首行名称或日期" className={inputClass + " h-10"} />
             </label>
             <div className="flex justify-end gap-2">
               <button type="button" className={buttonClass} onClick={() => setDialog(null)}>取消</button>
-              <button type="submit" className={primaryClass} disabled={!raw.trim()}>导入</button>
+              <button type="submit" className={primaryClass} disabled={!canImport}>导入</button>
             </div>
           </form>
         </Modal>

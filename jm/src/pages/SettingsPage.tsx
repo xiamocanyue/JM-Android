@@ -343,7 +343,10 @@ function RecommendPreferences({ uid }: { uid: string | null }) {
           <h2 className="break-words text-base font-semibold">{activeTag}</h2>
           <div className="mt-4 grid gap-2">
             {priorityIndex < 0 ? (
-              <button type="button" className={actionClass + " text-accent"} onClick={() => changePriority(addPriorityRecommendTag, "已设为优先推荐")}>★ 设为优先推荐</button>
+              <>
+                <button type="button" className={actionClass + " text-accent"} onClick={() => changePriority(addPriorityRecommendTag, "已设为优先推荐")}>★ 设为优先推荐</button>
+                <button type="button" className={actionClass + " text-red-600"} onClick={() => { if (mute(activeTag)) setActiveTag(null); }}>✕ 屏蔽此推荐标签</button>
+              </>
             ) : (
               <>
                 {priorityIndex > 0 ? (
@@ -352,7 +355,6 @@ function RecommendPreferences({ uid }: { uid: string | null }) {
                 <button type="button" className={actionClass} onClick={() => changePriority(removePriorityRecommendTag, "已取消优先推荐")}>取消优先</button>
               </>
             )}
-            <button type="button" className={actionClass + " text-red-600"} onClick={() => { if (mute(activeTag)) setActiveTag(null); }}>✕ 屏蔽此推荐标签</button>
             <button type="button" className="min-h-11 rounded-lg text-sm text-zinc-600 hover:bg-zinc-50" onClick={() => setActiveTag(null)}>取消</button>
           </div>
         </Modal>

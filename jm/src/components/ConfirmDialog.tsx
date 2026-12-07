@@ -90,7 +90,7 @@ export default function ConfirmDialog(props: ConfirmDialogProps) {
 
   return createPortal(
     <div
-      className="jm-safe-bottom fixed inset-0 z-50 flex items-end justify-center bg-zinc-950/55 p-4 backdrop-blur-sm sm:items-center"
+      className="jm-safe-bottom fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-4 backdrop-blur-sm sm:items-center"
       onPointerDown={(event) => {
         if (event.button !== 0) return;
         if (event.target === event.currentTarget && !busyRef.current) {

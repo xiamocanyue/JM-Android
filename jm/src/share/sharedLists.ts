@@ -37,11 +37,10 @@ function rememberAlbum(albums: Map<string, SharedAlbumItem>, aid: string, title?
   }
 }
 
-export function formatShareText(name: string, items: Array<{ aid: string; title?: string }>): string {
-  return [
-    "#JM分享|" + (cleanLine(name) || defaultName()),
-    ...items.map(({ aid, title }) => [aid.trim(), cleanLine(title ?? "")].filter(Boolean).join(" ")),
-  ].join("\n");
+export function formatShareText(name: string, items: readonly SharedAlbumItem[]): string {
+  const shareName = cleanLine(name);
+  const ids = items.map(({ aid }) => aid.trim()).filter((aid) => /^\d+$/.test(aid));
+  return (shareName ? [`#JM分享|${shareName}`, ...ids] : ids).join("\n");
 }
 
 export function parseShareText(raw: string, customName?: string): BooklistContent {

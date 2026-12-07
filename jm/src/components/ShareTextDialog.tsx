@@ -14,7 +14,7 @@ export default function ShareTextDialog({ name, albums, pendingNames = [], onClo
   const { showToast } = useToast();
   const [shareName, setShareName] = useState(name);
   const preview = useRef<HTMLTextAreaElement>(null);
-  const text = [formatShareText(shareName, albums), ...pendingNames].join("\n");
+  const text = [formatShareText(shareName, albums), ...pendingNames.map((name) => name.trim())].filter(Boolean).join("\n");
   useEffect(() => registerBackHandler(() => {
     onClose();
     return true;
@@ -50,8 +50,8 @@ export default function ShareTextDialog({ name, albums, pendingNames = [], onClo
       <h2 className="text-base font-semibold">分享书单</h2>
       <div className="mt-4 space-y-3">
         <label className="block text-sm">
-          合集名称
-          <input value={shareName} onChange={(event) => setShareName(event.currentTarget.value)} className="mt-1 h-10 w-full rounded-md border border-zinc-300 bg-surface px-3" />
+          合集名称（选填）
+          <input value={shareName} onChange={(event) => setShareName(event.currentTarget.value)} placeholder="留空时省略书单名称" className="mt-1 h-10 w-full rounded-md border border-zinc-300 bg-surface px-3" />
         </label>
         <label className="block text-sm">
           分享文本
