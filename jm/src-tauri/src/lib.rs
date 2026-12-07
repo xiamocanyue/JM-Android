@@ -36,6 +36,11 @@ static JM_API_BASES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static JM_API_BASE_INDEX: AtomicUsize = AtomicUsize::new(0);
 static LAST_AUTO_DOMAIN_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
 static READ_PROGRESS_DB: OnceLock<Result<sled::Db, String>> = OnceLock::new();
+static READ_CACHE_CLEANUP_LOCK: Mutex<()> = Mutex::new(());
+static READ_CACHE_STATS_LOCK: Mutex<()> = Mutex::new(());
+static READ_CACHE_WRITES_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
+static READ_CACHE_LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+static READ_CACHE_TRIM_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 const JM_HEADER_VER: &str = "1.7.5";
 const JM_APP_VERSION: &str = "2.0.6";
@@ -53,6 +58,11 @@ const JM_API_DOMAIN_SERVER_SECRET: &str = "diosfjckwpqpdfjkvnqQjsik";
 const AUTO_DOMAIN_REFRESH_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 const LOG_ROTATE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_ROTATE_FILES: usize = 3;
+const DEFAULT_READ_CACHE_MAX_MB: u64 = 1024;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+const COVER_CACHE_SUBDIR: &str = "cover";
+const READ_CACHE_TRIM_WRITE_INTERVAL: usize = 16;
+const READ_CACHE_TRIM_INTERVAL_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LogLevel {
@@ -97,7 +107,7 @@ macro_rules! logd {
     };
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppConfig {
     #[serde(default)]
@@ -108,6 +118,24 @@ struct AppConfig {
     api_base_selected: Option<String>,
     #[serde(default)]
     session_cookies: HashMap<String, String>,
+    #[serde(default = "default_read_cache_max_mb")]
+    read_cache_max_mb: u64,
+}
+
+fn default_read_cache_max_mb() -> u64 {
+    DEFAULT_READ_CACHE_MAX_MB
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            socks_proxy: None,
+            api_base_list: Vec::new(),
+            api_base_selected: None,
+            session_cookies: HashMap::new(),
+            read_cache_max_mb: default_read_cache_max_mb(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -994,6 +1022,118 @@ fn scan_dir_bytes(path: &std::path::Path) -> (u64, u64, i64) {
     (files, bytes, newest_ms)
 }
 
+fn enforce_read_cache_limit(
+    read_dir: &std::path::Path,
+    max_bytes: u64,
+    protect_aid: Option<&str>,
+) -> Result<usize, String> {
+    if max_bytes == 0 {
+        return Ok(0);
+    }
+    let entries = match std::fs::read_dir(read_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(format!(
+                "read cache directory {} failed: {e}",
+                read_dir.display()
+            ));
+        }
+    };
+    let protected = protect_aid.map(sanitize_path_component);
+    let mut total_bytes = 0u64;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read cache entry failed: {e}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("read cache entry type failed: {e}"))?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let (_, bytes, newest_ms) = scan_dir_bytes(&path);
+        total_bytes += bytes;
+        let name = entry.file_name();
+        if !protected.as_deref().is_some_and(|aid| name == aid) {
+            candidates.push((newest_ms, name, path, bytes));
+        }
+    }
+    if total_bytes <= max_bytes {
+        return Ok(0);
+    }
+
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut evicted = 0;
+    let mut first_error = None;
+    for (_, _, path, bytes) in candidates {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => evicted += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                first_error.get_or_insert_with(|| {
+                    format!("remove cache directory {} failed: {e}", path.display())
+                });
+                continue;
+            }
+        }
+        total_bytes -= bytes;
+    }
+    first_error.map_or(Ok(evicted), Err)
+}
+
+fn schedule_read_cache_trim(
+    app: tauri::AppHandle,
+    read_dir: std::path::PathBuf,
+    aid: Option<String>,
+) {
+    let writes = READ_CACHE_WRITES_SINCE_TRIM.fetch_add(1, Ordering::Relaxed) + 1;
+    let now_ms = now_unix_ms() as u64;
+    let last_ms = READ_CACHE_LAST_TRIM_MS.load(Ordering::Relaxed);
+    if writes < READ_CACHE_TRIM_WRITE_INTERVAL
+        && now_ms.saturating_sub(last_ms) < READ_CACHE_TRIM_INTERVAL_MS
+    {
+        return;
+    }
+    if READ_CACHE_TRIM_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    READ_CACHE_LAST_TRIM_MS.store(now_ms, Ordering::Relaxed);
+    READ_CACHE_WRITES_SINCE_TRIM.swap(0, Ordering::Relaxed);
+
+    match api_config_get_read_cache_max_mb() {
+        Ok(0) | Err(_) => {
+            READ_CACHE_TRIM_IN_PROGRESS.store(false, Ordering::Release);
+            return;
+        }
+        Ok(_) => {}
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let trim = || -> Result<(), String> {
+            let _guard = READ_CACHE_CLEANUP_LOCK
+                .lock()
+                .map_err(|_| "read cache cleanup lock poisoned".to_string())?;
+            // The setting may have changed while the worker was waiting for the lock.
+            let max_bytes = api_config_get_read_cache_max_mb()?.saturating_mul(BYTES_PER_MIB);
+            let result = enforce_read_cache_limit(&read_dir, max_bytes, aid.as_deref());
+            if !matches!(result, Ok(0)) {
+                let _ = update_read_cache_stats(app);
+            }
+            result.map(|_| ())
+        };
+        if let Err(e) = trim() {
+            logl!("[tauri][read-cache] trim failed: {e}");
+        }
+        READ_CACHE_TRIM_IN_PROGRESS.store(false, Ordering::Release);
+    });
+}
+
 fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1063,6 +1203,9 @@ fn refresh_read_cache_stats(
     data_dir: &std::path::Path,
 ) -> Result<(), String> {
     let started = Instant::now();
+    let _guard = READ_CACHE_STATS_LOCK
+        .lock()
+        .map_err(|_| "read cache stats lock poisoned".to_string())?;
     let mut total_files = 0u64;
     let mut total_bytes = 0u64;
     let mut total_comics = 0u64;
@@ -1208,6 +1351,43 @@ async fn api_config_get() -> Result<PublicAppConfig, String> {
     Ok(PublicAppConfig {
         socks_proxy: cfg.socks_proxy,
     })
+}
+
+#[tauri::command]
+fn api_config_get_read_cache_max_mb() -> Result<u64, String> {
+    let cfg = config_state()
+        .lock()
+        .map_err(|_| "config lock poisoned".to_string())?;
+    Ok(cfg.read_cache_max_mb)
+}
+
+#[tauri::command]
+fn api_config_set_read_cache_max_mb(
+    app: tauri::AppHandle,
+    max_mb: u64,
+) -> Result<ReadCacheStats, String> {
+    let _guard = READ_CACHE_CLEANUP_LOCK
+        .lock()
+        .map_err(|_| "read cache cleanup lock poisoned".to_string())?;
+    {
+        let mut cfg = config_state()
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        let mut updated = cfg.clone();
+        updated.read_cache_max_mb = max_mb;
+        save_config_to_disk(&updated)?;
+        *cfg = updated;
+    }
+    let eviction = if max_mb > 0 {
+        let read_dir = resolve_read_cache_dir(&app)?.join("read");
+        enforce_read_cache_limit(&read_dir, max_mb.saturating_mul(BYTES_PER_MIB), None)
+    } else {
+        Ok(0)
+    };
+    let stats = update_read_cache_stats(app);
+    eviction?;
+    stats?;
+    api_read_cache_stats()
 }
 
 #[tauri::command]
@@ -2245,6 +2425,26 @@ mod tests {
 
     static HTTP_CLIENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    struct TestCacheDir(std::path::PathBuf);
+
+    impl TestCacheDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "jm-{label}-test-{}-{}",
+                std::process::id(),
+                now_unix_ms()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestCacheDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn cancelling_in_flight_future_wakes_it_and_drops_the_work() {
         let registry = CancelRegistry::default();
@@ -2343,28 +2543,93 @@ mod tests {
     }
 
     #[test]
-    fn read_cache_cleanup_removes_entries_and_missing_directory_resets_stats() {
-        struct TempDir(std::path::PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
+    fn app_config_defaults_legacy_read_cache_limit_and_preserves_unlimited() {
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"socksProxy":"socks5://localhost:1080"}"#).unwrap();
+        assert_eq!(legacy.read_cache_max_mb, 1024);
+        assert_eq!(AppConfig::default().read_cache_max_mb, 1024);
 
-        let root = std::env::temp_dir().join(format!(
-            "jm-read-cache-test-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let root = TempDir(root);
+        let unlimited: AppConfig = serde_json::from_str(r#"{"readCacheMaxMb":0}"#).unwrap();
+        assert_eq!(unlimited.read_cache_max_mb, 0);
+        assert_eq!(
+            serde_json::to_value(unlimited).unwrap()["readCacheMaxMb"],
+            0
+        );
+    }
+
+    fn write_cache_test_page(path: &std::path::Path, bytes: &[u8], seconds: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn read_cache_limit_evicts_oldest_by_newest_file_and_breaks_ties_by_name() {
+        let root = TestCacheDir::new("cache-order");
+        let oldest = root.0.join("z-old");
+        let first_tie = root.0.join("a-tie");
+        let second_tie = root.0.join("b-tie");
+        let empty = root.0.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        write_cache_test_page(&oldest.join("1.jpg"), b"1234", 1_700_000_010);
+        write_cache_test_page(&first_tie.join("1.jpg"), b"1234", 1_700_000_020);
+        write_cache_test_page(&second_tie.join("1.jpg"), b"12", 1_700_000_000);
+        write_cache_test_page(&second_tie.join("2.jpg"), b"34", 1_700_000_020);
+
+        assert_eq!(enforce_read_cache_limit(&root.0, 12, None), Ok(0));
+        assert_eq!(enforce_read_cache_limit(&root.0, 8, None), Ok(2));
+        assert!(!empty.exists());
+        assert!(!oldest.exists());
+        assert!(first_tie.exists() && second_tie.exists());
+        assert_eq!(enforce_read_cache_limit(&root.0, 4, None), Ok(1));
+        assert!(!first_tie.exists());
+        assert!(second_tie.exists());
+        assert_eq!(scan_dir_bytes(&root.0).1, 4);
+    }
+
+    #[test]
+    fn read_cache_limit_skips_protected_aid_and_zero_disables_eviction() {
+        let root = TestCacheDir::new("cache-protect");
+        let protected = root.0.join("protected");
+        let other = root.0.join("other");
+        write_cache_test_page(&protected.join("1.jpg"), b"1234", 1_700_000_000);
+        write_cache_test_page(&other.join("1.jpg"), b"1234", 1_700_000_010);
+
+        assert_eq!(
+            enforce_read_cache_limit(&root.0.join("missing"), 1, None),
+            Ok(0)
+        );
+        assert_eq!(enforce_read_cache_limit(&root.0, 0, None), Ok(0));
+        assert!(protected.exists() && other.exists());
+        assert_eq!(
+            enforce_read_cache_limit(&root.0, 1, Some("pro/tected")),
+            Ok(1)
+        );
+        assert!(protected.exists());
+        assert!(!other.exists());
+    }
+
+    #[test]
+    fn read_cache_cleanup_removes_read_and_covers_and_resets_stats() {
+        let root = TestCacheDir::new("cache-cleanup");
         let data_dir = root.0.join("data");
-        let read_dir = root.0.join("jmcomic-cache").join("read");
+        let base = root.0.join("jmcomic-cache");
+        let read_dir = base.join("read");
+        let cover_dirs = [base.join("covers"), base.join(COVER_CACHE_SUBDIR)];
         let comic_dir = read_dir.join("123");
         std::fs::create_dir(&data_dir).unwrap();
         std::fs::create_dir_all(&comic_dir).unwrap();
         std::fs::write(comic_dir.join("00001.jpg"), b"image").unwrap();
         std::fs::write(read_dir.join("loose.tmp"), b"loose").unwrap();
+        for cover_dir in &cover_dirs {
+            std::fs::create_dir(cover_dir).unwrap();
+            std::fs::write(cover_dir.join("123.jpg"), b"cover").unwrap();
+        }
 
         let stats = || {
             let db = sled::open(data_dir.join("cache-stats.sled")).unwrap();
@@ -2382,12 +2647,40 @@ mod tests {
         refresh_read_cache_stats(&read_dir, &data_dir).unwrap();
         assert_eq!(stats(), (1, 5, 1, 1));
 
-        remove_read_cache_entries(&read_dir).unwrap();
+        let refresh_stats = || refresh_read_cache_stats(&read_dir, &data_dir);
+        cleanup_read_cache(&base, refresh_stats).unwrap();
         assert!(std::fs::read_dir(&read_dir).unwrap().next().is_none());
-        std::fs::remove_dir(&read_dir).unwrap();
-        remove_read_cache_entries(&read_dir).unwrap();
-        refresh_read_cache_stats(&read_dir, &data_dir).unwrap();
+        for cover_dir in &cover_dirs {
+            assert!(std::fs::read_dir(cover_dir).unwrap().next().is_none());
+        }
         assert_eq!(stats(), (0, 0, 0, 0));
+
+        std::fs::remove_dir(&read_dir).unwrap();
+        cleanup_read_cache(&base, refresh_stats).unwrap();
+        assert_eq!(stats(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn read_cache_cleanup_still_cleans_covers_and_refreshes_stats_on_read_error() {
+        let root = TestCacheDir::new("cache-cleanup-error");
+        let data_dir = root.0.join("data");
+        let read_dir = root.0.join("read");
+        let cover_dir = root.0.join("covers");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::create_dir_all(read_dir.join("123")).unwrap();
+        std::fs::write(read_dir.join("123").join("1.jpg"), b"page").unwrap();
+        refresh_read_cache_stats(&read_dir, &data_dir).unwrap();
+        std::fs::remove_dir_all(&read_dir).unwrap();
+        std::fs::write(&read_dir, b"blocks directory scan").unwrap();
+        std::fs::create_dir(&cover_dir).unwrap();
+        std::fs::write(cover_dir.join("123.jpg"), b"cover").unwrap();
+
+        let error = cleanup_read_cache(&root.0, || refresh_read_cache_stats(&read_dir, &data_dir))
+            .unwrap_err();
+        assert!(error.contains(&read_dir.display().to_string()), "{error}");
+        assert!(std::fs::read_dir(&cover_dir).unwrap().next().is_none());
+        let db = sled::open(data_dir.join("cache-stats.sled")).unwrap();
+        assert!(db.open_tree("read_cache_comics").unwrap().is_empty());
     }
 
     #[test]
@@ -2892,6 +3185,9 @@ async fn api_categories(cookies: HashMap<String, String>) -> Result<serde_json::
 #[tauri::command]
 fn api_read_cache_stats() -> Result<ReadCacheStats, String> {
     let data_dir = resolve_data_dir()?;
+    let _guard = READ_CACHE_STATS_LOCK
+        .lock()
+        .map_err(|_| "read cache stats lock poisoned".to_string())?;
     let db = sled::open(data_dir.join("cache-stats.sled"))
         .map_err(|e| format!("open cache stats db failed: {e}"))?;
     let summary_tree = db
@@ -2968,6 +3264,9 @@ fn api_read_offline_cache_upsert_chapter(
 fn api_read_cache_list(app: tauri::AppHandle) -> Result<Vec<ReadCacheComicStats>, String> {
     update_read_cache_stats(app)?;
     let data_dir = resolve_data_dir()?;
+    let _guard = READ_CACHE_STATS_LOCK
+        .lock()
+        .map_err(|_| "read cache stats lock poisoned".to_string())?;
     let db = sled::open(data_dir.join("cache-stats.sled"))
         .map_err(|e| format!("open cache stats db failed: {e}"))?;
     let comics_tree = db
@@ -2990,6 +3289,9 @@ fn api_read_cache_remove(app: tauri::AppHandle, aid: String) -> Result<ReadCache
     if trimmed.is_empty() {
         return Err("aid is empty".to_string());
     }
+    let _guard = READ_CACHE_CLEANUP_LOCK
+        .lock()
+        .map_err(|_| "read cache cleanup lock poisoned".to_string())?;
     let base = resolve_read_cache_dir(&app)?;
     let dir = base.join("read").join(sanitize_path_component(trimmed));
     if dir.exists() {
@@ -3007,7 +3309,7 @@ fn api_read_cache_refresh(app: tauri::AppHandle) -> Result<(), String> {
 fn remove_read_cache_entries(read_dir: &std::path::Path) -> Result<(), String> {
     let entries = match std::fs::read_dir(read_dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !read_dir.exists() => return Ok(()),
         Err(e) => {
             return Err(format!(
                 "read cache directory {} failed: {e}",
@@ -3028,7 +3330,11 @@ fn remove_read_cache_entries(read_dir: &std::path::Path) -> Result<(), String> {
                         std::fs::remove_file(&path)
                     }
                 });
-                result.map_err(|e| format!("remove cache entry {} failed: {e}", path.display()))
+                match result {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(format!("remove cache entry {} failed: {e}", path.display())),
+                }
             });
         if let Err(e) = removed {
             first_error.get_or_insert(e);
@@ -3037,14 +3343,27 @@ fn remove_read_cache_entries(read_dir: &std::path::Path) -> Result<(), String> {
     first_error.map_or(Ok(()), Err)
 }
 
+fn cleanup_read_cache(
+    base: &std::path::Path,
+    refresh_stats: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let read_cleanup = remove_read_cache_entries(&base.join("read"));
+    let cover_cleanup = remove_read_cache_entries(&base.join("covers"));
+    let current_cover_cleanup = remove_read_cache_entries(&base.join(COVER_CACHE_SUBDIR));
+    let stats = refresh_stats();
+    read_cleanup?;
+    cover_cleanup?;
+    current_cover_cleanup?;
+    stats
+}
+
 #[tauri::command]
 fn api_read_cache_cleanup(app: tauri::AppHandle) -> Result<ReadCacheStats, String> {
+    let _guard = READ_CACHE_CLEANUP_LOCK
+        .lock()
+        .map_err(|_| "read cache cleanup lock poisoned".to_string())?;
     let base = resolve_read_cache_dir(&app)?;
-    let read_dir = base.join("read");
-    let cleanup = remove_read_cache_entries(&read_dir);
-    let stats = update_read_cache_stats(app);
-    cleanup?;
-    stats?;
+    cleanup_read_cache(&base, || update_read_cache_stats(app))?;
     api_read_cache_stats()
 }
 
@@ -3300,7 +3619,7 @@ async fn api_cover_cache(url: String, app: tauri::AppHandle) -> Result<String, S
     }
 
     let base = resolve_read_cache_dir(&app)?;
-    let cover_dir = base.join("cover");
+    let cover_dir = base.join(COVER_CACHE_SUBDIR);
 
     let clean_url = url.split('#').next().unwrap_or(&url);
     let clean_url = clean_url.split('?').next().unwrap_or(clean_url);
@@ -3895,35 +4214,22 @@ async fn api_image_descramble_file(
         return Err("cancelled".to_string());
     }
 
-    let base_dir = resolve_read_cache_dir(&app)?;
-    let out_dir = match aid.as_deref() {
-        Some(a) => base_dir.join("read").join(sanitize_path_component(a)),
-        None => base_dir.join("read").join("unknown"),
-    };
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let read_dir = resolve_read_cache_dir(&app)?.join("read");
+    let out_dir = read_dir.join(sanitize_path_component(aid.as_deref().unwrap_or("unknown")));
 
     let key = md5_hex(&format!("{url}|{num}"));
-    let cached_png = out_dir.join(format!("{key}.png"));
-    if cached_png.exists() {
-        logd!(
-            "[tauri][imgfile] hit num={} out={:?} read_key={:?} cost_ms={}",
-            num,
-            cached_png,
-            read_key,
-            started.elapsed().as_millis()
-        );
-        return Ok(cached_png.to_string_lossy().to_string());
-    }
-    let cached_jpg = out_dir.join(format!("{key}.jpg"));
-    if cached_jpg.exists() {
-        logd!(
-            "[tauri][imgfile] hit num={} out={:?} read_key={:?} cost_ms={}",
-            num,
-            cached_jpg,
-            read_key,
-            started.elapsed().as_millis()
-        );
-        return Ok(cached_jpg.to_string_lossy().to_string());
+    for ext in ["jpg", "png"] {
+        let cached = out_dir.join(format!("{key}.{ext}"));
+        if cached.exists() {
+            logd!(
+                "[tauri][imgfile] hit num={} out={:?} read_key={:?} cost_ms={}",
+                num,
+                cached,
+                read_key,
+                started.elapsed().as_millis()
+            );
+            return Ok(cached.to_string_lossy().to_string());
+        }
     }
 
     let client = http_client()?;
@@ -3978,7 +4284,9 @@ async fn api_image_descramble_file(
 
     let out_path = out_dir.join(format!("{key}.{ext}"));
     if !out_path.exists() {
+        std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
         std::fs::write(&out_path, &out).map_err(|e| format!("write file failed: {e}"))?;
+        schedule_read_cache_trim(app, read_dir, aid);
     }
 
     logd!(
@@ -4618,6 +4926,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             api_config_get,
+            api_config_get_read_cache_max_mb,
+            api_config_set_read_cache_max_mb,
             api_config_set_socks_proxy,
             api_session_clear,
             app_update_check,

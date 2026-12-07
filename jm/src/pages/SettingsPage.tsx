@@ -60,7 +60,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  HelpCircle,
   Loader2,
   Moon,
   RefreshCw,
@@ -74,6 +73,14 @@ const THEME_OPTIONS: { mode: ThemeMode; label: string; Icon: typeof Sun }[] = [
   { mode: "dark", label: "深色", Icon: Moon },
   { mode: "system", label: "跟随系统", Icon: Smartphone },
 ];
+
+const DEFAULT_CACHE_MAX_MB = 1024;
+const CACHE_LIMIT_OPTIONS = [500, 1024, 2048, 4096, 0];
+
+function formatCacheLimitLabel(maxMb: number): string {
+  if (maxMb === 0) return "不限制";
+  return maxMb >= 1024 && maxMb % 1024 === 0 ? `${maxMb / 1024} GB` : `${maxMb} MB`;
+}
 
 type UpdateAssetInfo = {
   name: string;
@@ -160,10 +167,26 @@ function SettingsToggleRow({ label, description, checked, onChange }: {
   );
 }
 
+function SettingsSummary({ title, subtitle, compact }: { title: string; subtitle: string; compact?: boolean }) {
+  return (
+    <summary className={`flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg [&::-webkit-details-marker]:hidden ${compact ? "py-2" : "p-4"}`}>
+      <span className="min-w-0">
+        <span className="block text-sm font-medium text-zinc-900">{title}</span>
+        <span className="mt-0.5 block text-xs text-zinc-500">{subtitle}</span>
+      </span>
+      <ChevronDown
+        className="h-4 w-4 shrink-0 text-zinc-500 transition-transform group-open:rotate-180"
+        aria-hidden="true"
+      />
+    </summary>
+  );
+}
+
 export default function SettingsPage(props: { session: Session; onLogout: () => void }) {
   const [recentReadingHours] = useState(() => formatHoursText(summarize(listDays()).thisWeekMs));
   const { showToast } = useToast();
   const isLoggedIn = isAccountSession(props.session);
+  const androidShell = hasAndroidShell();
   const [wheelMultiplier, setWheelMultiplier] = useState(() => getReadWheelMultiplier());
   const [imageScale, setImageScale] = useState(() => getReadImageScale());
   const [readConcurrency, setReadConcurrency] = useState(() => getReadMaxConcurrency());
@@ -173,6 +196,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
   const [activeTheme, setActiveTheme] = useState<ResolvedTheme>(() => getAppliedTheme());
   const [accent, setAccentState] = useState<AccentKey>(() => getAccent());
+  const accentLabel = ACCENTS.find((option) => option.key === accent)?.label ?? "";
   const [nightFilter, setNightFilter] = useState(getNightFilterSettings);
   const { nightFilterEnabled, nightFilterBrightness, nightFilterWarmth } = nightFilter;
   const [socksProxy, setSocksProxy] = useState("");
@@ -184,13 +208,9 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   const [apiLatencyLoading, setApiLatencyLoading] = useState(false);
   const [apiDomainRefreshing, setApiDomainRefreshing] = useState(false);
   const [apiBaseSwitching, setApiBaseSwitching] = useState<string | null>(null);
-  const [cacheStats, setCacheStats] = useState<{
-    totalBytes: number;
-    totalFiles: number;
-    totalComics: number;
-    updatedAt: number;
-    elapsedMs?: number;
-  } | null>(null);
+  const [cacheStats, setCacheStats] = useState<ReadCacheStats | null>(null);
+  const [cacheMaxMb, setCacheMaxMb] = useState(DEFAULT_CACHE_MAX_MB);
+  const [cacheLimitSaving, setCacheLimitSaving] = useState(false);
   const [appVersion, setAppVersion] = useState<string>("");
   const buildChannel = useMemo(() => buildChannelFromVersion(appVersion), [appVersion]);
   const isDevBuild = buildChannel !== "release";
@@ -200,14 +220,13 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   const [updateDownloading, setUpdateDownloading] = useState(false);
   const [updateDownloadProgress, setUpdateDownloadProgress] = useState<number | null>(null);
   const [cacheError, setCacheError] = useState("");
-  const [cacheRefreshing, setCacheRefreshing] = useState(false);
+  const [cacheRefreshing, setCacheRefreshing] = useState(true);
   const [cacheCleaning, setCacheCleaning] = useState(false);
   const [confirmCacheCleanup, setConfirmCacheCleanup] = useState(false);
   const [cacheDetailOpen, setCacheDetailOpen] = useState(false);
   const [cacheItems, setCacheItems] = useState<ReadCacheComicStats[]>([]);
   const [cacheItemDeleting, setCacheItemDeleting] = useState<Record<string, boolean>>({});
-  const [cacheTipOpen, setCacheTipOpen] = useState(false);
-  const cacheTipRef = useRef<HTMLDivElement | null>(null);
+  const cacheBusy = cacheRefreshing || cacheCleaning || cacheLimitSaving || Object.values(cacheItemDeleting).some(Boolean);
   const updateDownloadUrlRef = useRef("");
 
   const formatBytes = (bytes: number) => {
@@ -391,18 +410,6 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   }, []);
 
   useEffect(() => {
-    if (!cacheTipOpen) return;
-    const onDown = (ev: MouseEvent) => {
-      const target = ev.target as HTMLElement | null;
-      if (!target) return;
-      if (cacheTipRef.current?.contains(target)) return;
-      setCacheTipOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [cacheTipOpen]);
-
-  useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     const setup = async () => {
@@ -453,12 +460,11 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
     const run = async () => {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
-        const stats = await invoke<{
-          totalBytes: number;
-          totalFiles: number;
-          totalComics: number;
-          updatedAt: number;
-        }>("api_read_cache_stats");
+        const maxMb = await invoke<number>("api_config_get_read_cache_max_mb")
+          .catch(() => DEFAULT_CACHE_MAX_MB);
+        if (cancelled) return;
+        setCacheMaxMb(maxMb ?? DEFAULT_CACHE_MAX_MB);
+        const stats = await invoke<ReadCacheStats>("api_read_cache_stats");
         const items = await invoke<ReadCacheComicStats[]>("api_read_cache_list");
         if (cancelled) return;
         setCacheStats(stats);
@@ -468,6 +474,8 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
         if (cancelled) return;
         const msg = e instanceof Error ? e.message : String(e);
         setCacheError(msg);
+      } finally {
+        if (!cancelled) setCacheRefreshing(false);
       }
     };
     void run();
@@ -482,13 +490,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("api_read_cache_refresh");
-      const stats = await invoke<{
-        totalBytes: number;
-        totalFiles: number;
-        totalComics: number;
-        updatedAt: number;
-        elapsedMs?: number;
-      }>("api_read_cache_stats");
+      const stats = await invoke<ReadCacheStats>("api_read_cache_stats");
       const items = await invoke<ReadCacheComicStats[]>("api_read_cache_list");
       setCacheStats(stats);
       setCacheItems(Array.isArray(items) ? items : []);
@@ -497,6 +499,30 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
       setCacheError(msg);
     } finally {
       setCacheRefreshing(false);
+    }
+  };
+
+  const changeCacheLimit = async (maxMb: number) => {
+    if (cacheBusy || cacheMaxMb === maxMb) return;
+    setCacheLimitSaving(true);
+    setCacheError("");
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const stats = await invoke<ReadCacheStats>("api_config_set_read_cache_max_mb", { maxMb });
+      setCacheMaxMb(maxMb);
+      setCacheStats(stats);
+      void refreshCachedAlbums();
+      showToast({ ok: true, text: `已设缓存上限为 ${formatCacheLimitLabel(maxMb)}` });
+      await invoke<ReadCacheComicStats[]>("api_read_cache_list").then(
+        (items) => setCacheItems(Array.isArray(items) ? items : []),
+        (e) => setCacheError(`刷新缓存详情失败：${e instanceof Error ? e.message : String(e)}`),
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setCacheError(msg);
+      showToast({ ok: false, text: `缓存设置失败：${msg}` });
+    } finally {
+      setCacheLimitSaving(false);
     }
   };
 
@@ -610,38 +636,34 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
         <h1 className="text-[26px] font-medium leading-none text-zinc-900">我的</h1>
       </div>
 
-      {/* Identity first — 我的 should say who you are before it says what you
-          can configure. */}
-      <div className="flex items-center gap-3.5 rounded-lg bg-white p-4">
-        <span className="h-12 w-12 flex-none rounded-pill bg-gradient-to-br from-accent to-accent-strong" />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[15px] font-medium text-zinc-900">
-            {props.session.user.username}
-          </span>
-          <span className="block truncate font-mono text-[10px] tracking-wide text-zinc-500">
-            {isLoggedIn ? `UID ${String(props.session.user.uid)}` : "游客模式 · 未登录账号"}
-          </span>
-          {isLoggedIn && props.session.user.level != null ? (
-            <span className="block truncate font-mono text-[10px] tracking-wide text-accent">
-              LV{props.session.user.level}
-              {props.session.user.level_name ? ` · ${props.session.user.level_name}` : ""}
-            </span>
-          ) : null}
-        </span>
-        {!isLoggedIn ? (
-          <button
-            type="button"
-            className="h-8 flex-none rounded-pill bg-zinc-900 px-3.5 text-xs font-medium text-white hover:bg-zinc-800"
-            onClick={props.onLogout}
-          >
-            去登录
-          </button>
-        ) : null}
+      <div className="flex items-center justify-between gap-3 rounded-lg bg-white p-3.5">
+        <div className="min-w-0">
+          <div className="truncate text-sm font-medium text-zinc-900">
+            {isLoggedIn ? props.session.user.username : "游客模式"}
+          </div>
+          {isLoggedIn ? (
+            <>
+              <div className="truncate text-xs text-zinc-700">
+                LV{props.session.user.level} · 金币 {props.session.user.coin}
+              </div>
+              <div className="truncate text-[10px] text-zinc-500">UID {String(props.session.user.uid)}</div>
+            </>
+          ) : (
+            <div className="truncate text-xs text-zinc-500">登录后可同步在线收藏</div>
+          )}
+        </div>
+        <button
+          type="button"
+          className={isLoggedIn
+            ? "h-8 shrink-0 rounded-pill border border-zinc-300 px-3 text-xs font-medium hover:bg-zinc-50"
+            : "h-8 shrink-0 rounded-pill bg-zinc-900 px-3 text-xs font-medium text-white hover:bg-zinc-800"}
+          onClick={props.onLogout}
+        >
+          {isLoggedIn ? "退出登录" : "登录账号"}
+        </button>
       </div>
 
-      {/* The bar dropped to five destinations, so 签到 lives under 我的 and this
-          row is its only entry point. */}
-      <NavLink to="/home/daily" className="flex items-center gap-3 rounded-lg bg-white p-4">
+      <NavLink to="/home/daily" className="flex items-center gap-3 rounded-lg bg-white p-3.5">
         <span className="flex h-10 w-10 flex-none items-center justify-center rounded-pill bg-accent/10 text-accent">
           <CalendarCheck className="h-5 w-5" />
         </span>
@@ -655,7 +677,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
       <NavLink
         to="/home/heatmap"
         state={{ fromSettings: true }}
-        className="flex items-center gap-2.5 rounded-lg bg-surface p-3.5 sm:gap-3 sm:p-4"
+        className="flex items-center gap-3 rounded-lg bg-white p-3.5"
       >
         <span className="flex h-10 w-10 flex-none items-center justify-center rounded-pill bg-accent/10 text-accent">
           <CalendarDays className="h-5 w-5" aria-hidden="true" />
@@ -664,15 +686,12 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
           <span className="block text-[13px] font-medium text-zinc-900">当月阅读热力图</span>
           <span className="block text-[11px] text-zinc-600">最近 7 天阅读：{recentReadingHours}</span>
         </span>
-        <span className="flex flex-none items-center gap-1 rounded-pill bg-accent-strong px-2.5 py-1.5 text-xs font-medium text-accent-fg">
-          查看热力图
-          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-        </span>
+        <ChevronRight className="h-4 w-4 flex-none text-zinc-400" aria-hidden="true" />
       </NavLink>
 
       <div className="rounded-lg bg-white p-4">
         <div className="mb-3 flex items-baseline justify-between gap-3">
-          <div className="text-sm font-medium text-zinc-900">外观</div>
+          <div className="text-sm font-medium text-zinc-900">外观模式</div>
           <div className="text-xs text-zinc-500">
             当前：{activeTheme === "dark" ? "深色" : "浅色"}
           </div>
@@ -699,20 +718,13 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
           })}
         </div>
 
-        <div className="mt-2 text-xs text-zinc-500">
-          {themeMode === "system"
-            ? "跟随系统：系统切换深色/浅色时应用会同步变化。"
-            : "已固定主题，不再跟随系统设置。"}
-        </div>
-
-        <div className="mt-4 border-t border-zinc-100 pt-3">
-          <div className="mb-2 flex items-baseline justify-between gap-3">
-            <div className="text-xs text-zinc-500">主题色</div>
-            <div className="text-xs text-zinc-400">
-              {ACCENTS.find((a) => a.key === accent)?.label ?? ""}
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-3">
+        <details className="group mt-2 rounded-lg border-t border-zinc-200 bg-white">
+          <SettingsSummary
+            compact
+            title="主题色与夜间护眼滤镜"
+            subtitle={`主题色：${accentLabel} · 夜间滤镜 ${nightFilterEnabled ? "开" : "关"}`}
+          />
+          <div className="flex flex-wrap gap-3 py-2">
             {ACCENTS.map((option) => {
               const selected = option.key === accent;
               return (
@@ -736,366 +748,327 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
               );
             })}
           </div>
-        </div>
-
-        <div className="mt-4 space-y-3 border-t border-zinc-200 pt-3">
-          <SettingsToggleRow
-            label="阅读护眼滤镜（夜间模式）"
-            checked={nightFilterEnabled}
-            onChange={(enabled) => setNightFilterSettings({ nightFilterEnabled: enabled })}
-          />
-          <fieldset disabled={!nightFilterEnabled} className="space-y-2 disabled:opacity-50">
-            <div className="text-xs text-zinc-700">
-              <div className="flex justify-between">
-                <span>图片亮度</span>
-                <span>{Math.round(nightFilterBrightness * 100)}%</span>
-              </div>
-              <TouchSafeSlider
-                {...NIGHT_FILTER_BRIGHTNESS}
-                value={nightFilterBrightness}
-                disabled={!nightFilterEnabled}
-                ariaLabel="夜间图片亮度"
-                ariaValueText={`${Math.round(nightFilterBrightness * 100)}%`}
-                onChange={(value) => setNightFilterSettings({ nightFilterBrightness: value })}
-              />
-            </div>
-            <div className="text-xs text-zinc-700">
-              <div className="flex justify-between">
-                <span>暖色强度</span>
-                <span>{Math.round(nightFilterWarmth * 100)}%</span>
-              </div>
-              <TouchSafeSlider
-                {...NIGHT_FILTER_WARMTH}
-                value={nightFilterWarmth}
-                disabled={!nightFilterEnabled}
-                ariaLabel="夜间暖色强度"
-                ariaValueText={`${Math.round(nightFilterWarmth * 100)}%`}
-                onChange={(value) => setNightFilterSettings({ nightFilterWarmth: value })}
-              />
-            </div>
-          </fieldset>
-          <div className="text-xs text-zinc-500">
-            夜间效果预览
-            <div
-              aria-hidden="true"
-              className="relative isolate mt-1 overflow-hidden rounded-md border border-zinc-200"
-            >
-              <div
-                className="flex h-9"
-                style={{ filter: nightFilterEnabled ? `brightness(${nightFilterBrightness})` : undefined }}
-              >
-                <div className="flex-1 bg-[#fefcf7]" />
-                <div className="flex-1 bg-[#e7b47d]" />
-                <div className="flex-1 bg-[#a1c8ba]" />
-                <div className="flex-1 bg-[#7999c9]" />
-                <div className="flex-1 bg-[#3c354e]" />
-              </div>
-              {nightFilterEnabled && nightFilterWarmth > 0 ? (
-                <div
-                  className="jm-reading-warmth pointer-events-none absolute inset-0"
-                  style={{ opacity: nightFilterWarmth }}
+          <div className="mt-2 space-y-3 border-t border-zinc-200 pt-3">
+            <SettingsToggleRow
+              label="阅读护眼滤镜（夜间模式）"
+              checked={nightFilterEnabled}
+              onChange={(enabled) => setNightFilterSettings({ nightFilterEnabled: enabled })}
+            />
+            <fieldset disabled={!nightFilterEnabled} className="space-y-2 disabled:opacity-50">
+              <div className="text-xs text-zinc-700">
+                <div className="flex justify-between">
+                  <span>图片亮度</span>
+                  <span>{Math.round(nightFilterBrightness * 100)}%</span>
+                </div>
+                <TouchSafeSlider
+                  {...NIGHT_FILTER_BRIGHTNESS}
+                  value={nightFilterBrightness}
+                  disabled={!nightFilterEnabled}
+                  ariaLabel="夜间图片亮度"
+                  ariaValueText={`${Math.round(nightFilterBrightness * 100)}%`}
+                  onChange={(value) => setNightFilterSettings({ nightFilterBrightness: value })}
                 />
-              ) : null}
+              </div>
+              <div className="text-xs text-zinc-700">
+                <div className="flex justify-between">
+                  <span>暖色强度</span>
+                  <span>{Math.round(nightFilterWarmth * 100)}%</span>
+                </div>
+                <TouchSafeSlider
+                  {...NIGHT_FILTER_WARMTH}
+                  value={nightFilterWarmth}
+                  disabled={!nightFilterEnabled}
+                  ariaLabel="夜间暖色强度"
+                  ariaValueText={`${Math.round(nightFilterWarmth * 100)}%`}
+                  onChange={(value) => setNightFilterSettings({ nightFilterWarmth: value })}
+                />
+              </div>
+            </fieldset>
+            <div className="text-xs text-zinc-500">
+              夜间效果预览
+              <div
+                aria-hidden="true"
+                className="relative isolate mt-1 overflow-hidden rounded-md border border-zinc-200"
+              >
+                <div
+                  className="flex h-9"
+                  style={{ filter: nightFilterEnabled ? `brightness(${nightFilterBrightness})` : undefined }}
+                >
+                  <div className="flex-1 bg-[#fefcf7]" />
+                  <div className="flex-1 bg-[#e7b47d]" />
+                  <div className="flex-1 bg-[#a1c8ba]" />
+                  <div className="flex-1 bg-[#7999c9]" />
+                  <div className="flex-1 bg-[#3c354e]" />
+                </div>
+                {nightFilterEnabled && nightFilterWarmth > 0 ? (
+                  <div
+                    className="jm-reading-warmth pointer-events-none absolute inset-0"
+                    style={{ opacity: nightFilterWarmth }}
+                  />
+                ) : null}
+              </div>
             </div>
+          </div>
+        </details>
+      </div>
+
+      <details className="group rounded-lg bg-white">
+        <SettingsSummary
+          title="阅读设置"
+          subtitle={`连续阅读 ${continuousReading ? "开" : "关"}${androidShell ? ` · 沉浸式 ${readImmersive ? "开" : "关"}` : ""} · 并发 ${readConcurrency}`}
+        />
+        <div className="space-y-3 border-t border-zinc-200 p-4">
+          <div className="space-y-3">
+            <SettingsToggleRow
+              label="连续阅读"
+              description="预加载相邻章节，可跨章节来回滚动"
+              checked={continuousReading}
+              onChange={(enabled) => {
+                setContinuousReadingState(enabled);
+                setContinuousReading(enabled);
+              }}
+            />
+            {androidShell ? (
+              <>
+                <SettingsToggleRow
+                  label="沉浸式阅读"
+                  description="阅读时隐藏状态栏与导航栏；从屏幕边缘上滑可临时唤出"
+                  checked={readImmersive}
+                  onChange={(enabled) => {
+                    setReadImmersiveState(enabled);
+                    setReadImmersive(enabled);
+                  }}
+                />
+                <SettingsToggleRow
+                  label="音量键翻页"
+                  description="阅读时用音量键上一页 / 下一页（默认关闭）"
+                  checked={readVolumeKeys}
+                  onChange={(enabled) => {
+                    setReadVolumeKeysState(enabled);
+                    setReadVolumeKeys(enabled);
+                  }}
+                />
+              </>
+            ) : null}
+          </div>
+          <div className="space-y-3 border-t border-zinc-200 pt-3">
+            <div className="text-sm text-zinc-700">
+              图片处理并发数：<span className="font-medium text-zinc-900">{readConcurrency}</span>
+            </div>
+            <TouchSafeSlider
+              min={MIN_READ_MAX_CONCURRENCY}
+              max={MAX_READ_MAX_CONCURRENCY}
+              step={1}
+              value={readConcurrency}
+              ariaLabel="图片处理并发数"
+              onChange={(value) => {
+                setReadConcurrency(value);
+                setReadMaxConcurrency(value);
+              }}
+            />
+            <div className="flex items-center justify-between text-xs text-zinc-500">
+              <div>{MIN_READ_MAX_CONCURRENCY}</div>
+              <div>{MAX_READ_MAX_CONCURRENCY}</div>
+            </div>
+            <div className="text-xs text-zinc-500">
+              调度采用慢启动爬升（先用较低并发快速出首屏的图片，确认稳定后再逐步增加到并发上限）：优先保证可视区内容，再尽量吃满带宽。
+            </div>
+            <button
+              type="button"
+              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
+              onClick={() => {
+                setReadConcurrency(DEFAULT_READ_MAX_CONCURRENCY);
+                setReadMaxConcurrency(DEFAULT_READ_MAX_CONCURRENCY);
+              }}
+            >
+              恢复默认（{DEFAULT_READ_MAX_CONCURRENCY}）
+            </button>
+          </div>
+          <div className="hidden space-y-3 border-t border-zinc-200 pt-3 md:block">
+            <div className="text-sm text-zinc-700">
+              鼠标滚轮滚动倍率：<span className="font-medium text-zinc-900">{wheelMultiplier.toFixed(1)}x</span>
+            </div>
+            <TouchSafeSlider
+              min={MIN_WHEEL_MULTIPLIER}
+              max={MAX_WHEEL_MULTIPLIER}
+              step={0.1}
+              value={wheelMultiplier}
+              ariaLabel="鼠标滚轮滚动倍率"
+              ariaValueText={`${wheelMultiplier.toFixed(1)}x`}
+              onChange={(value) => {
+                setWheelMultiplier(value);
+                setReadWheelMultiplier(value);
+              }}
+            />
+            <div className="flex items-center justify-between text-xs text-zinc-500">
+              <div>{MIN_WHEEL_MULTIPLIER.toFixed(1)}x</div>
+              <div>{MAX_WHEEL_MULTIPLIER.toFixed(1)}x</div>
+            </div>
+            <div className="text-xs text-zinc-500">
+              仅对“鼠标滚轮”增幅，触控板/平滑滚动不受影响。
+            </div>
+            <button
+              type="button"
+              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
+              onClick={() => {
+                setWheelMultiplier(DEFAULT_WHEEL_MULTIPLIER);
+                setReadWheelMultiplier(DEFAULT_WHEEL_MULTIPLIER);
+              }}
+            >
+              恢复默认（{DEFAULT_WHEEL_MULTIPLIER.toFixed(1)}x）
+            </button>
+
+            <div className="pt-3 text-sm text-zinc-700">
+              阅读图片大小：<span className="font-medium text-zinc-900">{Math.round(imageScale * 100)}%</span>
+            </div>
+            <TouchSafeSlider
+              min={Math.round(MIN_READ_IMG_SCALE * 100)}
+              max={Math.round(MAX_READ_IMG_SCALE * 100)}
+              step={5}
+              value={Math.round(imageScale * 100)}
+              ariaLabel="阅读图片大小"
+              ariaValueText={`${Math.round(imageScale * 100)}%`}
+              onChange={(percent) => {
+                const value = percent / 100;
+                setImageScale(value);
+                setReadImageScale(value);
+              }}
+            />
+            <div className="flex items-center justify-between text-xs text-zinc-500">
+              <div>{Math.round(MIN_READ_IMG_SCALE * 100)}%</div>
+              <div>{Math.round(MAX_READ_IMG_SCALE * 100)}%</div>
+            </div>
+            <button
+              type="button"
+              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
+              onClick={() => {
+                setImageScale(DEFAULT_READ_IMG_SCALE);
+                setReadImageScale(DEFAULT_READ_IMG_SCALE);
+              }}
+            >
+              恢复默认（{Math.round(DEFAULT_READ_IMG_SCALE * 100)}%）
+            </button>
           </div>
         </div>
-      </div>
+      </details>
 
-      <div className="rounded-lg bg-white p-4">
-        <div className="mb-3 text-sm font-medium text-zinc-900">账号</div>
-        {isLoggedIn ? (
-          <div className="mb-3 space-y-1 text-sm text-zinc-700">
-            <div>用户名：{props.session.user.username}</div>
-            <div>UID：{String(props.session.user.uid)}</div>
-            <div>
-              等级：LV{props.session.user.level}
-              {props.session.user.level_name ? ` · ${props.session.user.level_name}` : ""}
+      <details className="group rounded-lg bg-white">
+        <SettingsSummary
+          title="存储与缓存"
+          subtitle={`${cacheStats ? formatBytes(cacheStats.totalBytes) : cacheError ? "读取失败" : "加载中…"} · 上限 ${formatCacheLimitLabel(cacheMaxMb)}`}
+        />
+        <div className="space-y-3 border-t border-zinc-200 p-4">
+          {cacheStats ? (
+            <div className="space-y-1 text-sm text-zinc-700">
+              <div>阅读缓存：{formatBytes(cacheStats.totalBytes)}</div>
+              <div>文件数：{cacheStats.totalFiles} · 漫画数：{cacheStats.totalComics}</div>
+              <div>计算耗时：{cacheStats.elapsedMs ? `${cacheStats.elapsedMs} ms` : "—"}</div>
+              <div className="text-xs text-zinc-500">
+                更新于：{cacheStats.updatedAt ? new Date(cacheStats.updatedAt).toLocaleString() : "—"}
+              </div>
             </div>
-            <div>金币：{props.session.user.coin}</div>
+          ) : null}
+          <div className="space-y-2 border-t border-zinc-200 pt-3">
+            <div className="text-sm font-medium text-zinc-900" id="read-cache-limit">自动缓存容量上限</div>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby="read-cache-limit">
+              {CACHE_LIMIT_OPTIONS.map((maxMb) => (
+                <button
+                  key={maxMb}
+                  type="button"
+                  aria-pressed={maxMb === cacheMaxMb}
+                  disabled={cacheBusy}
+                  className={`h-8 whitespace-nowrap rounded-pill border px-2.5 text-xs disabled:opacity-60 ${maxMb === cacheMaxMb
+                    ? "border-zinc-900 bg-zinc-900 text-white"
+                    : "border-zinc-300 text-zinc-700 hover:bg-zinc-50"}`}
+                  onClick={() => void changeCacheLimit(maxMb)}
+                >
+                  {formatCacheLimitLabel(maxMb)}
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-zinc-500">超过上限时将自动优先清理最久未读的缓存目录；清除缓存同时清理封面缓存。</p>
           </div>
-        ) : (
-          <div className="mb-3 text-xs text-zinc-500">
-            当前为游客模式，登录后可同步在线收藏、推荐与每日签到。
-          </div>
-        )}
-        <button
-          type="button"
-          className={
-            isLoggedIn
-              ? "h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50"
-              : "h-9 rounded-pill bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-800"
-          }
-          onClick={props.onLogout}
-        >
-          {isLoggedIn ? "退出登录" : "登录账号"}
-        </button>
-      </div>
-
-      <div className="rounded-lg bg-white p-4">
-        <div className="mb-3 text-sm font-medium text-zinc-900">缓存状态</div>
-        <div className="mb-2 flex items-center gap-2">
-          <button
-            type="button"
-            className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm hover:bg-zinc-50 disabled:opacity-60"
-            onClick={() => void refreshCacheStats()}
-            disabled={cacheRefreshing || cacheCleaning}
-          >
-            手动刷新
-          </button>
-          <button
-            type="button"
-            className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm hover:bg-zinc-50 disabled:opacity-60"
-            onClick={() => setCacheDetailOpen((v) => !v)}
-            disabled={cacheRefreshing || cacheCleaning}
-          >
-            {cacheDetailOpen ? "收起详情" : "缓存详情"}
-          </button>
-          <div className="relative flex items-center gap-1" ref={cacheTipRef}>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm hover:bg-zinc-50 disabled:opacity-60"
+              onClick={() => void refreshCacheStats()}
+              disabled={cacheBusy}
+            >
+              手动刷新
+            </button>
+            <button
+              type="button"
+              className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm hover:bg-zinc-50 disabled:opacity-60"
+              onClick={() => setCacheDetailOpen((v) => !v)}
+              disabled={cacheBusy}
+            >
+              {cacheDetailOpen ? "收起详情" : "缓存详情"}
+            </button>
             <button
               type="button"
               className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-sm text-red-600 hover:bg-zinc-50 disabled:opacity-60"
               onClick={() => setConfirmCacheCleanup(true)}
-              disabled={cacheRefreshing || cacheCleaning}
+              disabled={cacheBusy}
             >
               清除缓存
             </button>
             <ConfirmDialog
               open={confirmCacheCleanup}
               title="确认清除全部缓存"
-              description="将删除所有已缓存的漫画图片和离线元数据（阅读进度不会被清除），确定继续吗？"
+              description="将清除阅读缓存与封面缓存，阅读进度会保留。确定继续吗？"
               confirmLabel="确认清除"
               danger
               busy={cacheCleaning}
               onConfirm={() => void cleanupCache()}
               onCancel={() => setConfirmCacheCleanup(false)}
             />
-            <button
-              type="button"
-              className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-600 hover:bg-zinc-50"
-              onClick={() => setCacheTipOpen((v) => !v)}
-              aria-label="查看缓存清理策略"
-            >
-              <HelpCircle className="h-4 w-4" />
-            </button>
-            {cacheTipOpen ? (
-              <div className="glass absolute right-0 top-9 z-10 w-[min(320px,90vw)] break-words rounded-xl p-2 text-xs text-zinc-700 md:w-64">
-                 点击「清除缓存」将删除全部阅读缓存。每次清理仅删除阅读缓存目录下的内容。
-              </div>
-            ) : null}
           </div>
-          {cacheRefreshing ? <div className="text-xs text-zinc-500">正在计算...</div> : null}
-          {cacheCleaning ? <div className="text-xs text-zinc-500">正在清理...</div> : null}
-        </div>
-        {cacheError ? (
-          <div className="text-sm text-red-600">读取失败：{cacheError}</div>
-        ) : cacheStats ? (
-          <div className="space-y-1 text-sm text-zinc-700">
-            <div>阅读缓存：{formatBytes(cacheStats.totalBytes)}</div>
-            <div>
-              文件数：{cacheStats.totalFiles} · 漫画数：{cacheStats.totalComics}
+          {cacheRefreshing || cacheCleaning || cacheLimitSaving ? (
+            <div role="status" className="text-xs text-zinc-500">
+              {cacheCleaning ? "正在清理…" : cacheLimitSaving ? "正在设置上限…" : "正在读取缓存…"}
             </div>
-            <div>计算耗时：{cacheStats.elapsedMs ? `${cacheStats.elapsedMs} ms` : "—"}</div>
-            <div className="text-xs text-zinc-500">
-              更新于：{cacheStats.updatedAt ? new Date(cacheStats.updatedAt).toLocaleString() : "—"}
-            </div>
-          </div>
-        ) : (
-          <div className="text-sm text-zinc-500">加载中…</div>
-        )}
-        {cacheDetailOpen ? (
-          <div className="mt-3 overflow-hidden rounded-md border border-zinc-200">
-            {cacheItems.length === 0 ? (
-              <div className="p-3 text-sm text-zinc-500">暂无阅读缓存条目</div>
-            ) : (
-              <div className="max-h-80 overflow-auto divide-y divide-zinc-100">
-                {cacheItems.map((item) => (
-                  <div key={item.aid} className="flex items-center gap-3 px-3 py-2 text-sm">
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium text-zinc-900">#{item.aid}</div>
-                      <div className="truncate text-xs text-zinc-500">
-                        {formatBytes(item.bytes)} · {item.files} 个文件
-                        {item.newestMs ? ` · 最近 ${new Date(item.newestMs).toLocaleString()}` : ""}
+          ) : null}
+          {cacheError ? <div className="text-sm text-red-600">{cacheError}</div> : null}
+          {cacheDetailOpen ? (
+            <div className="mt-3 overflow-hidden rounded-md border border-zinc-200">
+              {cacheItems.length === 0 ? (
+                <div className="p-3 text-sm text-zinc-500">暂无阅读缓存条目</div>
+              ) : (
+                <div className="max-h-80 overflow-auto divide-y divide-zinc-100">
+                  {cacheItems.map((item) => (
+                    <div key={item.aid} className="flex items-center gap-3 px-3 py-2 text-sm">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-zinc-900">#{item.aid}</div>
+                        <div className="truncate text-xs text-zinc-500">
+                          {formatBytes(item.bytes)} · {item.files} 个文件
+                          {item.newestMs ? ` · 最近 ${new Date(item.newestMs).toLocaleString()}` : ""}
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-xs text-red-600 hover:bg-zinc-50 disabled:opacity-60"
+                        onClick={() => void removeCacheItem(item.aid)}
+                        disabled={cacheBusy}
+                      >
+                        {cacheItemDeleting[item.aid] ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                        删除
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="inline-flex h-8 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-xs text-red-600 hover:bg-zinc-50 disabled:opacity-60"
-                      onClick={() => void removeCacheItem(item.aid)}
-                      disabled={Boolean(cacheItemDeleting[item.aid]) || cacheRefreshing || cacheCleaning}
-                    >
-                      {cacheItemDeleting[item.aid] ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Trash2 className="h-3.5 w-3.5" />
-                      )}
-                      删除
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        ) : null}
-      </div>
-
-      <div className="rounded-lg bg-white p-4">
-        <div className="mb-3 text-sm font-medium text-zinc-900">阅读体验</div>
-        <div className="space-y-3">
-          <SettingsToggleRow
-            label="连续阅读"
-            description="预加载相邻章节，可跨章节来回滚动"
-            checked={continuousReading}
-            onChange={(enabled) => {
-              setContinuousReadingState(enabled);
-              setContinuousReading(enabled);
-            }}
-          />
-          {hasAndroidShell() ? (
-            <>
-              <SettingsToggleRow
-                label="沉浸式阅读"
-                description="阅读时隐藏状态栏与导航栏；从屏幕边缘上滑可临时唤出"
-                checked={readImmersive}
-                onChange={(enabled) => {
-                  setReadImmersiveState(enabled);
-                  setReadImmersive(enabled);
-                }}
-              />
-              <SettingsToggleRow
-                label="音量键翻页"
-                description="阅读时用音量键上一页 / 下一页（默认关闭）"
-                checked={readVolumeKeys}
-                onChange={(enabled) => {
-                  setReadVolumeKeysState(enabled);
-                  setReadVolumeKeys(enabled);
-                }}
-              />
-            </>
+                  ))}
+                </div>
+              )}
+            </div>
           ) : null}
         </div>
-      </div>
-
-      <div className="hidden md:block rounded-lg bg-white p-4">
-        <div className="mb-3 text-sm font-medium text-zinc-900">阅读滚动</div>
-
-        <div className="space-y-3">
-          <div className="text-sm text-zinc-700">
-            鼠标滚轮滚动倍率：<span className="font-medium text-zinc-900">{wheelMultiplier.toFixed(1)}x</span>
-          </div>
-          <TouchSafeSlider
-            min={MIN_WHEEL_MULTIPLIER}
-            max={MAX_WHEEL_MULTIPLIER}
-            step={0.1}
-            value={wheelMultiplier}
-            ariaLabel="鼠标滚轮滚动倍率"
-            ariaValueText={`${wheelMultiplier.toFixed(1)}x`}
-            onChange={(value) => {
-              setWheelMultiplier(value);
-              setReadWheelMultiplier(value);
-            }}
-          />
-          <div className="flex items-center justify-between text-xs text-zinc-500">
-            <div>{MIN_WHEEL_MULTIPLIER.toFixed(1)}x</div>
-            <div>{MAX_WHEEL_MULTIPLIER.toFixed(1)}x</div>
-          </div>
-          <div className="text-xs text-zinc-500">
-            仅对“鼠标滚轮”增幅，触控板/平滑滚动不受影响。
-          </div>
-          <button
-            type="button"
-            className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-            onClick={() => {
-              setWheelMultiplier(DEFAULT_WHEEL_MULTIPLIER);
-              setReadWheelMultiplier(DEFAULT_WHEEL_MULTIPLIER);
-            }}
-          >
-            恢复默认（{DEFAULT_WHEEL_MULTIPLIER.toFixed(1)}x）
-          </button>
-
-          <div className="pt-3 text-sm text-zinc-700">
-            阅读图片大小：<span className="font-medium text-zinc-900">{Math.round(imageScale * 100)}%</span>
-          </div>
-          <TouchSafeSlider
-            min={Math.round(MIN_READ_IMG_SCALE * 100)}
-            max={Math.round(MAX_READ_IMG_SCALE * 100)}
-            step={5}
-            value={Math.round(imageScale * 100)}
-            ariaLabel="阅读图片大小"
-            ariaValueText={`${Math.round(imageScale * 100)}%`}
-            onChange={(percent) => {
-              const value = percent / 100;
-              setImageScale(value);
-              setReadImageScale(value);
-            }}
-          />
-          <div className="flex items-center justify-between text-xs text-zinc-500">
-            <div>{Math.round(MIN_READ_IMG_SCALE * 100)}%</div>
-            <div>{Math.round(MAX_READ_IMG_SCALE * 100)}%</div>
-          </div>
-          <button
-            type="button"
-            className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-            onClick={() => {
-              setImageScale(DEFAULT_READ_IMG_SCALE);
-              setReadImageScale(DEFAULT_READ_IMG_SCALE);
-            }}
-          >
-            恢复默认（{Math.round(DEFAULT_READ_IMG_SCALE * 100)}%）
-          </button>
-
-        </div>
-      </div>
-
-      <div className="rounded-lg bg-white p-4">
-        <div className="mb-3 text-sm font-medium text-zinc-900">阅读性能</div>
-        <div className="space-y-3">
-          <div className="text-sm text-zinc-700">
-            图片处理并发数：<span className="font-medium text-zinc-900">{readConcurrency}</span>
-          </div>
-          <TouchSafeSlider
-            min={MIN_READ_MAX_CONCURRENCY}
-            max={MAX_READ_MAX_CONCURRENCY}
-            step={1}
-            value={readConcurrency}
-            ariaLabel="图片处理并发数"
-            onChange={(value) => {
-              setReadConcurrency(value);
-              setReadMaxConcurrency(value);
-            }}
-          />
-          <div className="flex items-center justify-between text-xs text-zinc-500">
-            <div>{MIN_READ_MAX_CONCURRENCY}</div>
-            <div>{MAX_READ_MAX_CONCURRENCY}</div>
-          </div>
-          <div className="text-xs text-zinc-500">
-            调度采用慢启动爬升（先用较低并发快速出首屏的图片，确认稳定后再逐步增加到并发上限）：优先保证可视区内容，再尽量吃满带宽。
-          </div>
-          <button
-            type="button"
-            className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-            onClick={() => {
-              setReadConcurrency(DEFAULT_READ_MAX_CONCURRENCY);
-              setReadMaxConcurrency(DEFAULT_READ_MAX_CONCURRENCY);
-            }}
-          >
-            恢复默认（{DEFAULT_READ_MAX_CONCURRENCY}）
-          </button>
-        </div>
-      </div>
+      </details>
 
       <details className="group rounded-lg bg-white">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg p-4 [&::-webkit-details-marker]:hidden">
-          <span className="min-w-0">
-            <span className="block text-sm font-medium text-zinc-900">网络与高级设置</span>
-            <span className="mt-0.5 block text-xs text-zinc-500">
-              SOCKS 代理 · API 域名测速 · 阅读进度导入导出
-            </span>
-          </span>
-          <ChevronDown
-            className="h-4 w-4 shrink-0 text-zinc-500 transition-transform group-open:rotate-180"
-            aria-hidden="true"
-          />
-        </summary>
+        <SettingsSummary title="网络与高级设置" subtitle="SOCKS 代理 · API 域名测速 · 阅读进度导入导出" />
         <div className="divide-y divide-zinc-200 border-t border-zinc-200">
           <section className="p-4">
             <div className="mb-3 text-sm font-medium text-zinc-900">网络代理</div>
@@ -1306,15 +1279,15 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
         </div>
       </details>
 
-      {appVersion ? (
-        <div className="rounded-lg bg-white p-4">
-          <div className="mb-3 text-sm font-medium text-zinc-900">关于</div>
+      <details className="group rounded-lg bg-white">
+        <SettingsSummary title="关于与更新" subtitle={`当前版本 ${appVersion || "—"}`} />
+        <div className="border-t border-zinc-200 p-4">
           <div className="text-sm text-zinc-700">
-            版本：{appVersion}（{isDevBuild ? "dev" : "release"}）
+            版本：{appVersion || "—"}{appVersion ? `（${isDevBuild ? "dev" : "release"}）` : ""}
           </div>
-          {updateInfo?.currentTag ? (
-            <div className="mt-1 text-xs text-zinc-500">构建：{updateInfo.currentTag}</div>
-          ) : null}
+          <div className="mt-1 text-xs text-zinc-500">
+            构建：{updateInfo?.currentTag || appVersion.split("+")[1] || "—"}
+          </div>
 
           {isDevBuild ? (
             <div className="mt-2 text-xs text-zinc-500">开发模式不检查更新</div>
@@ -1374,20 +1347,20 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
                     自动更新
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-900 hover:bg-zinc-50"
-                  onClick={() =>
-                    openUrl(updateInfo?.releaseUrl || "https://github.com/alexsunxl/jm-tauri/releases/latest")
-                  }
-                >
-                  打开发布页
-                </button>
               </div>
             </div>
           )}
+          <button
+            type="button"
+            className="mt-2 h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-900 hover:bg-zinc-50"
+            onClick={() =>
+              openUrl(updateInfo?.releaseUrl || "https://github.com/xiamocanyue/JM-Android/releases/latest")
+            }
+          >
+            打开发布页
+          </button>
         </div>
-      ) : null}
+      </details>
     </div>
   );
 }

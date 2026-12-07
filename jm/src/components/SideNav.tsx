@@ -36,6 +36,7 @@ function MobileBottomNav() {
             <Link
               key={to}
               to={to}
+              replace
               title={mobileLabel}
               aria-current={active ? "page" : undefined}
               className={[
@@ -77,8 +78,8 @@ export default function SideNav(props: {
     <div className="flex flex-col gap-3">
       <Section title="导航">
         <div className="flex flex-col gap-2 text-sm">
-          {NAV_ITEMS.map(({ to, label, Icon }) => (
-            <NavLink key={to} to={to} end={to === "/home/home"} className={navLinkClass}>
+          {NAV_ITEMS.map(({ to, label, mobileLabel, Icon }) => (
+            <NavLink key={to} to={to} replace={Boolean(mobileLabel)} end={to === "/home/home"} className={navLinkClass}>
               <span className="flex items-center gap-2 leading-none">
                 <Icon className="h-4 w-4" />
                 {label}

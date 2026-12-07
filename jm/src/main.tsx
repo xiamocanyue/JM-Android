@@ -9,7 +9,6 @@ import { initShell } from "./platform/shell";
 
 initTheme();
 initAccent();
-// No-op unless the Android shell bridge is present.
 initShell();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(

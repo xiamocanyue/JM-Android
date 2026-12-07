@@ -136,7 +136,7 @@ test("dark theme leaves no light surfaces on list pages", async ({ page }) => {
   await shot(page, "favorites-dark");
 
   await page.goto("/#/home/settings");
-  await expect(page.getByText("外观", { exact: true })).toBeVisible();
+  await expect(page.getByText("外观模式", { exact: true })).toBeVisible();
   expect(await lightSurfaces(page)).toEqual([]);
   await shot(page, "settings-dark-full");
 

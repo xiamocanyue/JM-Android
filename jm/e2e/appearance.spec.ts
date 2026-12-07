@@ -72,16 +72,17 @@ test("强调色切换作用于主按钮与滑块，并可持久化", async ({ pa
   await expectStyle(primary, "background-color", ACCENT_LIGHT.blue);
   await expectStyle(primary, "color", ACCENT_FG_LIGHT);
 
-  // Native controls follow the accent too.
-  const range = page.locator('input[type="range"]:visible').first();
-  expect(await range.evaluate((el) => getComputedStyle(el).accentColor)).toBe(ACCENT_LIGHT.blue);
+  await page.locator("summary").filter({ hasText: "阅读设置" }).click();
+  const rangeFill = page.getByRole("slider", { name: "图片处理并发数" }).locator(".bg-accent").first();
+  await expectStyle(rangeFill, "background-color", ACCENT_LIGHT.blue);
 
   await shot(page, "accent-blue-light");
 
+  await page.locator("summary").filter({ hasText: "主题色与夜间护眼滤镜" }).click();
   await page.getByRole("button", { name: "主题色 紫" }).click();
   await expect(html).toHaveAttribute("data-accent", "purple");
   await expectStyle(primary, "background-color", ACCENT_LIGHT.purple);
-  expect(await range.evaluate((el) => getComputedStyle(el).accentColor)).toBe(ACCENT_LIGHT.purple);
+  await expectStyle(rangeFill, "background-color", ACCENT_LIGHT.purple);
   await shot(page, "accent-purple-light");
 
   // The monochrome option reproduces the original look.
@@ -103,6 +104,7 @@ test("强调色切换作用于主按钮与滑块，并可持久化", async ({ pa
   await expect(html).toHaveClass(/dark/);
   expect(await page.evaluate(() => localStorage.getItem("jm_accent"))).toBe("purple");
 
+  await page.locator("summary").filter({ hasText: "主题色与夜间护眼滤镜" }).click();
   await page.getByRole("button", { name: "主题色 默认" }).click();
   await expectStyle(darkPrimary, "background-color", ACCENT_DARK.default);
 });

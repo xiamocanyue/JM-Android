@@ -13,7 +13,7 @@ import { installTauriMock } from "./support/tauriMock";
  * unavailable — the panel must say so and fall back to the default location.
  */
 
-test.use({ viewport: { width: 412, height: 915 } });
+test.use({ viewport: { width: 360, height: 780 } });
 
 const shotDir = process.env.JM_SHOT_DIR;
 async function shot(page: Page, name: string, fullPage = false) {
@@ -29,12 +29,19 @@ async function openDetail(page: Page) {
     albumSeries: [{ id: "50001", sort: 1, name: "第一话", images: ["00001.jpg", "00002.jpg"] }],
   });
   await page.goto("/#/detail/50001");
-  await expect(page.getByRole("button", { name: "导出" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "更多操作" })).toBeVisible();
 }
 
 test("详情页可以导出解密原图与 PDF，并把参数与进度传给后端", async ({ page }) => {
   await openDetail(page);
 
+  const positions = await Promise.all(
+    ["返回", "更多操作", "收藏", "开始阅读"].map((name) => page.getByRole("button", { name, exact: true }).first().boundingBox()),
+  );
+  expect(positions.every((box, index) => box && box.y === positions[0]?.y
+    && (index === 0 || box.x > positions[index - 1]!.x) && box.x + box.width <= 360)).toBe(true);
+  await page.getByRole("button", { name: "更多操作" }).click();
+  await expect(page.getByRole("button", { name: "一键缓存" })).toBeVisible();
   await page.getByRole("button", { name: "导出" }).click();
   await expect(page.getByText("导出到目录")).toBeVisible();
   // Default destination comes from the backend (resolved asynchronously).
@@ -81,6 +88,7 @@ test("导出面板在深色主题下正常", async ({ page }) => {
   await openDetail(page);
   await page.evaluate(() => localStorage.setItem("jm_theme_mode", "dark"));
   await page.reload();
+  await page.getByRole("button", { name: "更多操作" }).click();
   await expect(page.getByRole("button", { name: "导出" })).toBeVisible();
   await page.getByRole("button", { name: "导出" }).click();
   await expect(page.getByText("导出到目录")).toBeVisible();

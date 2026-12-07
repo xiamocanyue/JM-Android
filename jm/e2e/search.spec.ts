@@ -13,7 +13,7 @@ import { installTauriMock } from "./support/tauriMock";
  * the bottom pulls the next server page when the buffer runs out.
  */
 
-test.use({ viewport: { width: 412, height: 915 } });
+test.use({ viewport: { width: 360, height: 780 } });
 
 function makeItems(n: number) {
   return Array.from({ length: n }, (_, i) => {
@@ -22,13 +22,16 @@ function makeItems(n: number) {
   });
 }
 
-/** List rows each expose a 详情 button, so the count of those is the row count. */
 function resultRows(page: Page) {
-  return page.getByRole("button", { name: "详情", exact: true });
+  return page.getByTitle(/^Result \d+$/);
+}
+
+function loadMore(page: Page) {
+  return page.getByRole("button", { name: /^点击或继续下滑加载更多/ });
 }
 
 async function searchFor(page: Page, query: string) {
-  const input = page.getByPlaceholder("输入关键词 / JM12345");
+  const input = page.getByRole("textbox", { name: "搜索关键词、标签或 JM号" });
   await input.click();
   await input.fill(query);
   await page.getByRole("button", { name: "搜索", exact: true }).click();
@@ -59,20 +62,25 @@ test("每次加载条数决定每批展示的结果数量", async ({ page }) => 
   await page.goto("/#/home/search");
   await searchFor(page, "batch");
 
+  const sorts = page.getByRole("group", { name: "排序方式" }).getByRole("button");
+  await expect(sorts).toHaveCount(4);
+  const tops = await sorts.evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().top));
+  expect(new Set(tops).size).toBe(1);
+  await expect(page.getByRole("button", { name: "加载更多", exact: true })).toHaveCount(0);
   // Default batch size is 20; the first server page holds 60 so no extra fetch
   // is needed for the second batch.
   await expect(resultRows(page)).toHaveCount(20);
   const callsAfterFirstBatch = await searchCallCount(page);
   expect(callsAfterFirstBatch).toBe(1);
 
-  await page.getByRole("button", { name: "加载更多" }).click();
+  await loadMore(page).dispatchEvent("click");
   await expect(resultRows(page)).toHaveCount(40);
   // Still served from the buffered page — no additional request.
   expect(await searchCallCount(page)).toBe(callsAfterFirstBatch);
 
   // Switching the batch size changes the granularity of the next batch.
   await page.getByLabel("每次加载结果数").selectOption("10");
-  await page.getByRole("button", { name: "加载更多" }).click();
+  await loadMore(page).dispatchEvent("click");
   await expect(resultRows(page)).toHaveCount(50);
   expect(await searchCallCount(page)).toBe(callsAfterFirstBatch);
 
@@ -107,13 +115,13 @@ test("划到最底部自动加载下一批，直到全部加载完", async ({ pa
   // A cold start (app restart / reload) restores the session from storage too.
   await page.evaluate(() => localStorage.setItem("jm_theme_mode", "dark"));
   await page.reload();
-  await expect(page.getByPlaceholder("输入关键词 / JM12345")).toHaveValue("scroll");
+  await expect(page.getByRole("textbox", { name: "搜索关键词、标签或 JM号" })).toHaveValue("scroll");
   await expect(resultRows(page)).toHaveCount(45);
   expect(await searchCallCount(page)).toBe(0);
   await shot(page, "search-restored-dark");
 });
 
-test("切到别的页面再回来，搜索条件、结果与滚动位置都保留", async ({ page }) => {
+test("从详情页返回时，搜索条件、结果与滚动位置都保留", async ({ page }) => {
   await installTauriMock(page, { searchItems: makeItems(120), searchPageSize: 60 });
   await page.goto("/#/home/search");
   await searchFor(page, "keep");
@@ -124,21 +132,18 @@ test("切到别的页面再回来，搜索条件、结果与滚动位置都保�
   await page.evaluate(() => window.scrollTo(0, 600));
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(300);
 
-  await page.getByRole("link", { name: /首页/ }).click();
-  await expect(page).toHaveURL(/\/#\/home\/home$/);
-  await expect(page.getByText("Result 001", { exact: true })).toHaveCount(0);
-
-  await page.getByRole("link", { name: /搜索/ }).click();
-  await expect(page).toHaveURL(/\/#\/home\/search/);
+  await resultRows(page).first().dispatchEvent("click");
+  await page.getByRole("button", { name: "返回", exact: true }).click();
+  await expect(page).toHaveURL(/\/#\/home\/home\?search=1/);
 
   // Same query, same results, and — crucially — no refetch.
-  await expect(page.getByPlaceholder("输入关键词 / JM12345")).toHaveValue("keep");
+  await expect(page.getByRole("textbox", { name: "搜索关键词、标签或 JM号" })).toHaveValue("keep");
   await expect(resultRows(page)).toHaveCount(20);
   expect(await searchCallCount(page)).toBe(callsBeforeLeaving);
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(300);
 
   // The buffered page is still there, so the next batch needs no request.
-  await page.getByRole("button", { name: "加载更多" }).click();
+  await loadMore(page).dispatchEvent("click");
   await expect(resultRows(page)).toHaveCount(40);
   expect(await searchCallCount(page)).toBe(callsBeforeLeaving);
 });
@@ -151,10 +156,11 @@ test("清空结果后不再保留上一次搜索", async ({ page }) => {
 
   await page.getByRole("button", { name: "清空结果" }).click();
   await expect(resultRows(page)).toHaveCount(0);
-  await expect(page.getByText("暂无结果")).toBeVisible();
-
-  await page.getByRole("link", { name: /首页/ }).click();
-  await page.getByRole("link", { name: /搜索/ }).click();
+  const input = page.getByRole("textbox", { name: "搜索关键词、标签或 JM号" });
+  await expect(input).toBeEmpty();
+  await page.getByRole("button", { name: "取消" }).click();
+  await expect(page).toHaveURL(/\/#\/home\/home$/);
+  await input.click();
   await expect(resultRows(page)).toHaveCount(0);
 });
 

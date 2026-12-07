@@ -317,12 +317,13 @@ function HomeRoute(props: { session: Session; onAuthExpired: () => Promise<boole
   const navigate = useNavigate();
   const location = useLocation();
   const fromPath = `${location.pathname}${location.search}`;
+  const fromSearch = new URLSearchParams(location.search).get("search") === "1";
   const openComic = useCallback<OpenHomeComic>(
     (aid, options) => navigate(`/detail/${aid}`, {
       replace: options?.replace,
-      state: { fromPath: options?.fromPath ?? fromPath },
+      state: { fromPath: options?.fromPath ?? fromPath, historyBack: fromSearch && !options?.replace },
     }),
-    [fromPath, navigate],
+    [fromPath, fromSearch, navigate],
   );
 
   return <HomePage session={props.session} onAuthExpired={props.onAuthExpired} onRequireLogin={props.onRequireLogin} onOpenComic={openComic} />;
@@ -433,7 +434,7 @@ function DetailRoute(props: { session: Session; onAuthExpired: () => Promise<boo
   const { aid } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const fromPath = (location.state as { fromPath?: string } | null)?.fromPath;
+  const { fromPath, historyBack } = (location.state ?? {}) as { fromPath?: string; historyBack?: boolean };
   if (!aid) return <Navigate to="/home/home" replace />;
 
   return (
@@ -441,8 +442,8 @@ function DetailRoute(props: { session: Session; onAuthExpired: () => Promise<boo
       session={props.session}
       aid={aid}
       onBack={() => {
-        if (fromPath) navigate(fromPath, { replace: true });
-        else navigate(-1);
+        if (historyBack || !fromPath) navigate(-1);
+        else navigate(fromPath, { replace: true });
       }}
       onAuthExpired={props.onAuthExpired}
       onOpenSearch={(query) => {

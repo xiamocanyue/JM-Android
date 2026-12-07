@@ -19,8 +19,8 @@ pub fn descramble_image_bytes(bytes: &[u8], num: i64) -> Result<(Vec<u8>, ImageF
 }
 
 /// Reassembles one page. `num <= 1` means the page was stored unscrambled and is
-/// handed back untouched. JPEG input stays JPEG, everything else becomes PNG (the
-/// WebP encoder is deliberately not used here).
+/// handed back untouched. Scrambled pages become quality-85 JPEGs, except that
+/// PNGs with transparent pixels stay PNGs.
 pub fn descramble_image_bytes_with_cancel(
     bytes: &[u8],
     num: i64,
@@ -82,39 +82,37 @@ pub fn descramble_image_bytes_with_cancel(
 
     let out_rgba = image::RgbaImage::from_raw(w, h, dst).ok_or("image buffer create failed")?;
 
-    let fmt_out = if fmt_in == ImageFormat::Jpeg {
-        ImageFormat::Jpeg
-    } else {
-        ImageFormat::Png
-    };
-
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err("cancelled".to_string());
     }
 
     let mut out_bytes = Vec::new();
-    if fmt_out == ImageFormat::Jpeg {
-        let rgb = image::DynamicImage::ImageRgba8(out_rgba).to_rgb8();
-        image::DynamicImage::ImageRgb8(rgb)
-            .write_to(&mut Cursor::new(&mut out_bytes), fmt_out)
-            .map_err(|e| format!("encode image failed: {e}"))?;
-    } else {
+    if fmt_in == ImageFormat::Png && has_transparency(&out_rgba) {
         image::DynamicImage::ImageRgba8(out_rgba)
-            .write_to(&mut Cursor::new(&mut out_bytes), fmt_out)
+            .write_to(&mut Cursor::new(&mut out_bytes), ImageFormat::Png)
             .map_err(|e| format!("encode image failed: {e}"))?;
+        return Ok((out_bytes, ImageFormat::Png));
     }
 
-    Ok((out_bytes, fmt_out))
+    let rgb = image::DynamicImage::ImageRgba8(out_rgba).into_rgb8();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out_bytes, 85)
+        .encode_image(&rgb)
+        .map_err(|e| format!("encode image failed: {e}"))?;
+    Ok((out_bytes, ImageFormat::Jpeg))
+}
+
+fn has_transparency(rgba: &image::RgbaImage) -> bool {
+    rgba.pixels().any(|pixel| pixel.0[3] < 255)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{DynamicImage, Rgb, RgbImage};
+    use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
 
     /// Build the stored form of a synthetic page: strips bottom-first, with the
     /// remainder on the page's first strip (the last one stored).
-    fn scramble(original: &RgbImage, num: u32) -> RgbImage {
+    fn scramble(original: &RgbaImage, num: u32) -> RgbaImage {
         let (w, h) = original.dimensions();
         let copy_height = h / num;
         let rem = h % num;
@@ -128,7 +126,7 @@ mod tests {
         }
         assert_eq!(total, h);
 
-        let mut stored = RgbImage::new(w, h);
+        let mut stored = RgbaImage::new(w, h);
         let mut y = 0u32;
         for (start, end) in bounds.iter().rev() {
             for dy in 0..(end - start) {
@@ -141,37 +139,78 @@ mod tests {
         stored
     }
 
-    fn as_png(img: RgbImage) -> Vec<u8> {
+    fn encode(img: DynamicImage, fmt: ImageFormat) -> Vec<u8> {
         let mut out = Vec::new();
-        DynamicImage::ImageRgb8(img)
-            .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
-            .expect("encode png");
+        img.write_to(&mut Cursor::new(&mut out), fmt)
+            .expect("encode image");
         out
     }
 
-    #[test]
-    fn strips_go_back_in_the_original_order() {
-        // 9 rows over 4 strips exercises the remainder (the first strip is 3 tall).
-        let (w, h, num) = (4u32, 9u32, 4u32);
-        let original = RgbImage::from_fn(w, h, |_, y| Rgb([y as u8, (y * 7) as u8, 3]));
-
-        let (out, fmt) =
-            descramble_image_bytes(&as_png(scramble(&original, num)), num as i64).expect("decode");
-        assert_eq!(fmt, ImageFormat::Png);
-
-        let decoded = image::load_from_memory(&out).expect("decode result").to_rgb8();
-        assert_eq!(decoded.dimensions(), (w, h));
-        assert_eq!(
-            decoded.as_raw(),
-            original.as_raw(),
-            "strips were not put back in the original order"
+    fn assert_page_becomes_jpeg(input_format: ImageFormat, alpha: u8) {
+        // The first of four strips has one extra row. Fine texture makes the
+        // lossless inputs larger than JPEG, and distinct brightness shows strip order.
+        let (w, h, num) = (128, 129, 4);
+        let mut noise = 0x1020_3040u32;
+        let original = RgbaImage::from_fn(w, h, |_, y| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = 20 + 60 * (y.saturating_sub(1) / 32) as u8 + (noise >> 27) as u8;
+            Rgba([value, value, value, alpha])
+        });
+        let stored = encode(
+            DynamicImage::ImageRgba8(scramble(&original, num)),
+            input_format,
         );
+        let (out, fmt) = descramble_image_bytes(&stored, i64::from(num)).expect("descramble");
+        assert_eq!(fmt, ImageFormat::Jpeg);
+        assert_eq!(image::guess_format(&out).unwrap(), ImageFormat::Jpeg);
+        let legacy_png = encode(DynamicImage::ImageRgba8(original.clone()), ImageFormat::Png);
+        assert!(out.len() < legacy_png.len());
+        assert!(out.len() < stored.len());
+
+        let decoded = image::load_from_memory(&out)
+            .expect("decode result")
+            .to_rgb8();
+        assert_eq!(decoded.dimensions(), (w, h));
+        for (decoded, original) in decoded.pixels().zip(original.pixels()) {
+            for (&actual, &expected) in decoded.0.iter().zip(&original.0[..3]) {
+                assert!(actual.abs_diff(expected) <= 25, "{actual} vs {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_png_becomes_jpeg_with_strips_in_order() {
+        assert_page_becomes_jpeg(ImageFormat::Png, 255);
+    }
+
+    #[test]
+    fn webp_becomes_jpeg_with_strips_in_order() {
+        for alpha in [255, 254] {
+            assert_page_becomes_jpeg(ImageFormat::WebP, alpha);
+        }
+    }
+
+    #[test]
+    fn transparent_png_preserves_exact_rgba_and_strip_order() {
+        let (w, h, num) = (4, 9, 4);
+        let original = RgbaImage::from_fn(w, h, |x, y| {
+            let alpha = if x == 1 && y == 7 { 254 } else { 255 };
+            Rgba([x as u8, y as u8, (y * 7) as u8, alpha])
+        });
+        let stored = encode(
+            DynamicImage::ImageRgba8(scramble(&original, num)),
+            ImageFormat::Png,
+        );
+        let (out, fmt) = descramble_image_bytes(&stored, i64::from(num)).expect("descramble");
+        assert_eq!(fmt, ImageFormat::Png);
+        assert_eq!(image::guess_format(&out).unwrap(), ImageFormat::Png);
+        assert_eq!(image::load_from_memory(&out).unwrap().to_rgba8(), original);
     }
 
     #[test]
     fn an_unscrambled_page_is_passed_through_untouched() {
         let original = RgbImage::from_fn(3, 5, |x, y| Rgb([x as u8, y as u8, 9]));
-        let png = as_png(original.clone());
+        let png = encode(DynamicImage::ImageRgb8(original), ImageFormat::Png);
 
         for num in [0i64, 1] {
             let (out, fmt) = descramble_image_bytes(&png, num).expect("passthrough");

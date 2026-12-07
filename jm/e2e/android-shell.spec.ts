@@ -268,6 +268,7 @@ test("设置页的 Android 阅读开关只在该平台出现，并可持久化",
   await installAndroidShell(page);
 
   await page.goto("/#/home/settings");
+  await page.locator("summary").filter({ hasText: "阅读设置" }).click();
   const continuousReading = page.getByRole("switch", { name: "连续阅读" });
   await expect(continuousReading).toBeVisible();
   await page.getByText("连续阅读", { exact: true }).tap();
@@ -336,6 +337,7 @@ test("没有原生桥时这些改动完全惰性（桌面 / 浏览器）", async
 
   // Android-only switches are not offered, and the compact field size stays.
   await page.goto("/#/home/settings");
+  await page.locator("summary").filter({ hasText: "阅读设置" }).click();
   await expect(page.getByRole("switch", { name: "连续阅读" })).toBeVisible();
   await expect(page.getByRole("switch", { name: "音量键翻页" })).toHaveCount(0);
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Heart, Loader2, Search } from "lucide-react";
 
 import { isAccountSession, loadSession, type Session } from "../auth/session";
@@ -34,7 +34,7 @@ const MAX_SEARCH_HISTORY = 12;
 
 /** How many results one "batch" reveals. The backend page size is fixed, so a
  *  batch is a slice of the accumulated results rather than a request size. */
-const BATCH_SIZE_OPTIONS = [10, 20, 30, 50];
+const BATCH_SIZE_OPTIONS = [10, 20, 30, 40, 50];
 const DEFAULT_BATCH_SIZE = 20;
 
 /** Results are cached so returning to the page is instant; keep the payload
@@ -195,8 +195,10 @@ export default function HomeSearchPanel(props: {
 }) {
   const adapter = useMemo(createSearchAdapter, []);
   const { active } = props;
-  const favoriteUid = isAccountSession(props.session) ? String(props.session.user.uid).trim() : null;
+  const accountSession = isAccountSession(props.session);
+  const favoriteUid = accountSession ? String(props.session.user.uid).trim() : null;
   const location = useLocation();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const scrollSentinelRef = useRef<HTMLDivElement | null>(null);
 
@@ -237,6 +239,9 @@ export default function HomeSearchPanel(props: {
   const historyRef = useRef(history);
 
   const composingRef = useRef(false);
+  const wasActiveRef = useRef(active);
+  const activatingRef = useRef(false);
+  const closingRef = useRef(false);
   const queryInputRef = useRef<HTMLInputElement | null>(null);
   const handledLocationRef = useRef<string | null>(null);
   const requestEpochRef = useRef(0);
@@ -272,13 +277,16 @@ export default function HomeSearchPanel(props: {
     if (aids.length) recordFavoriteIds(favoriteUid, aids);
   }, [active, adapter, favoriteUid, items]);
 
-  const isResultFavorited = (aid: string, item: unknown): boolean => {
+  const resolveFavorited = (aid: string, item: unknown): boolean => {
     if (favoriteUid === null || !aid) return false;
     return getFavoriteOverride(favoriteUid, [aid]) ??
       (searchFavoriteFlag(item) === true || isKnownFavorite(favoriteUid, [aid]) === true);
   };
 
   const list = visibleCount > 0 ? items.slice(0, visibleCount) : [];
+  const favoritedCount = accountSession
+    ? list.filter((item) => resolveFavorited(adapter.itemId(item), item)).length
+    : 0;
   const hasMoreInBuffer = visibleCount < items.length;
   const canLoadMore = Boolean(committedQuery) && (hasMoreInBuffer || !exhausted);
   const showSentinel = active && list.length > 0 && canLoadMore && !errorText;
@@ -466,8 +474,8 @@ export default function HomeSearchPanel(props: {
     const sort = options?.sort ?? searchSort;
     resetResults(q, sort, options?.breakdown ?? searchBreakdown(parsed), options?.autoFallback);
     if (!options?.autoFallback) recordQuery(q);
-    setSearchParams({ search: "1", q, sort }, { replace: true });
-  }, [adapter, props.onOpenComic, queryInput, recordQuery, resetResults, searchSort, setSearchParams]);
+    setSearchParams({ search: "1", q, sort }, { replace: true, state: location.state });
+  }, [adapter, location.state, props.onOpenComic, queryInput, recordQuery, resetResults, searchSort, setSearchParams]);
 
   // Consume prefill once per navigation. URL changes from back/forward and
   // legacy links share this path, while in-panel submissions already reset.
@@ -494,8 +502,8 @@ export default function HomeSearchPanel(props: {
         setSearchSort(sort);
       }
     }
-    if (prefill) setSearchParams({ search: "1", q, sort }, { replace: true });
-  }, [adapter, coerceSort, location.key, props.onOpenComic, recordQuery, resetResults, searchParams, setSearchParams]);
+    if (prefill) setSearchParams({ search: "1", q, sort }, { replace: true, state: location.state });
+  }, [adapter, coerceSort, location.key, location.state, props.onOpenComic, recordQuery, resetResults, searchParams, setSearchParams]);
 
   // A failed first page stays available for manual retry instead of looping.
   useEffect(() => {
@@ -634,22 +642,37 @@ export default function HomeSearchPanel(props: {
 
   const clearResults = useCallback(() => {
     resetResults("", searchSort);
-    setSearchParams({ search: "1" }, { replace: true });
+    setSearchParams({ search: "1" }, { replace: true, state: location.state });
     saveState(emptyState(searchSort));
-  }, [resetResults, searchSort, setSearchParams]);
+  }, [location.state, resetResults, searchSort, setSearchParams]);
 
   const activate = () => {
-    if (!active) setSearchParams({ search: "1" }, { replace: true });
+    if (active || activatingRef.current) return;
+    activatingRef.current = true;
+    setSearchParams({ search: "1" }, { state: { searchFromHome: true } });
   };
 
   const closePanel = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
     queryInputRef.current?.blur();
-    resetResults("", searchSort);
-    saveState(emptyState(searchSort));
-    setSearchParams({}, { replace: true });
-  }, [resetResults, searchSort, setSearchParams]);
+    if (location.state?.searchFromHome) navigate(-1);
+    else setSearchParams({}, { replace: true });
+  }, [location.state, navigate, setSearchParams]);
   const closePanelRef = useRef(closePanel);
   closePanelRef.current = closePanel;
+
+  useLayoutEffect(() => {
+    if (!active && wasActiveRef.current) {
+      activatingRef.current = false;
+      closingRef.current = false;
+      queryInputRef.current?.blur();
+      composingRef.current = false;
+      resetResults("", searchSort);
+      saveState(emptyState(searchSort));
+    }
+    wasActiveRef.current = active;
+  }, [active, resetResults, searchSort]);
 
   useEffect(() => {
     if (!active) return;
@@ -665,7 +688,7 @@ export default function HomeSearchPanel(props: {
     else {
       searchSortRef.current = sort;
       setSearchSort(sort);
-      setSearchParams({ search: "1", sort }, { replace: true });
+      setSearchParams({ search: "1", sort }, { replace: true, state: location.state });
     }
   };
 
@@ -742,22 +765,22 @@ export default function HomeSearchPanel(props: {
       {active ? (
         <>
           <div className="rounded-lg border border-zinc-200 bg-surface p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex flex-wrap gap-1.5" role="group" aria-label="排序方式">
-                {adapter.sorts.map((option) => (
-                  <button
-                    key={option.key}
-                    type="button"
-                    aria-pressed={searchSort === option.key}
-                    className={`h-[30px] rounded-pill border px-3.5 text-xs font-medium transition-colors ${searchSort === option.key
-                      ? "border-zinc-900 bg-zinc-900 text-white"
-                      : "border-zinc-300 text-zinc-600 hover:text-zinc-900"}`}
-                    onClick={() => changeSort(option.key)}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
+            <div className="grid grid-cols-4 gap-1.5" role="group" aria-label="排序方式">
+              {adapter.sorts.map((option) => (
+                <button
+                  key={option.key}
+                  type="button"
+                  aria-pressed={searchSort === option.key}
+                  className={`h-[30px] whitespace-nowrap rounded-pill border px-1.5 text-xs font-medium transition-colors ${searchSort === option.key
+                    ? "border-zinc-900 bg-zinc-900 text-white"
+                    : "border-zinc-300 text-zinc-600 hover:text-zinc-900"}`}
+                  onClick={() => changeSort(option.key)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-2">
               <label className="flex h-[30px] items-center gap-1 rounded-pill border border-zinc-200 px-2.5 text-xs text-zinc-700">
                 <span className="whitespace-nowrap text-xs text-zinc-500">每次加载</span>
                 <select
@@ -773,27 +796,18 @@ export default function HomeSearchPanel(props: {
                   ))}
                 </select>
               </label>
-            </div>
-
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
-                onClick={() => void loadMore()}
-                disabled={loading || !canLoadMore}
-              >
-                加载更多
-              </button>
-              <button
-                type="button"
-                className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
-                onClick={clearResults}
-                disabled={!committedQuery && !items.length}
-              >
-                清空结果
-              </button>
-              <div className="text-sm text-zinc-600">
-                {loading ? "加载中…" : !canLoadMore && committedQuery ? "已全部加载" : ""}
+              <div className="flex items-center gap-2 whitespace-nowrap text-xs">
+                <span role="status" className="text-zinc-600">
+                  {loading ? "加载中…" : !canLoadMore && committedQuery && !errorText ? "已全部加载" : ""}
+                </span>
+                <button
+                  type="button"
+                  className="h-[30px] rounded-pill border border-zinc-300 px-2.5 hover:bg-zinc-50 disabled:opacity-60"
+                  onClick={clearResults}
+                  disabled={!committedQuery && !items.length}
+                >
+                  清空结果
+                </button>
               </div>
             </div>
 
@@ -888,6 +902,7 @@ export default function HomeSearchPanel(props: {
               <div className="mb-3 flex items-center justify-between gap-2 text-sm font-medium text-zinc-900">
                 <div className="text-xs text-zinc-600">
                   {total != null ? `共 ${total} 条 · ` : ""}已加载 {list.length}
+                  {accountSession ? ` · 已收藏 ${favoritedCount}` : ""}
                 </div>
                 <ListViewToggle value={viewMode} onChange={setViewMode} />
               </div>
@@ -901,7 +916,7 @@ export default function HomeSearchPanel(props: {
                 <div className="grid grid-cols-2 gap-x-4 gap-y-5 md:grid-cols-3">
                   {list.map((item, idx) => {
                     const aid = adapter.itemId(item);
-                    const isFavorited = isResultFavorited(aid, item);
+                    const isFavorited = resolveFavorited(aid, item);
                     return (
                       <AlbumGridCard
                         key={`${aid}-${idx}`}
@@ -919,7 +934,7 @@ export default function HomeSearchPanel(props: {
                 <div className="flex flex-col gap-2">
                   {list.map((item, idx) => {
                     const aid = adapter.itemId(item);
-                    const isFavorited = isResultFavorited(aid, item);
+                    const isFavorited = resolveFavorited(aid, item);
                     const title = adapter.itemTitle(item) || `搜索结果 ${idx + 1}`;
                     const author = adapter.itemAuthor(item);
                     const row = item as { category?: { title?: string }; category_sub?: { title?: string } } | null;
@@ -980,15 +995,18 @@ export default function HomeSearchPanel(props: {
                 <>
                   {showSentinel ? <div ref={scrollSentinelRef} className="h-px w-full" aria-hidden="true" /> : null}
                   <div className="flex items-center justify-center gap-2 py-3 text-xs text-zinc-500">
-                    {loading ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        正在加载更多…
-                      </>
-                    ) : !canLoadMore ? (
+                    {!canLoadMore ? (
                       <span>已经到底了 · 共 {list.length} 条</span>
                     ) : !errorText ? (
-                      <span>继续下滑自动加载下一批（每次 {batchSize} 条）</span>
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-2 hover:text-zinc-900 hover:underline disabled:opacity-60"
+                        onClick={() => void loadMore()}
+                        disabled={loading}
+                      >
+                        {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                        {loading ? "正在加载更多…" : `点击或继续下滑加载更多（每次 ${batchSize} 条）`}
+                      </button>
                     ) : null}
                   </div>
                 </>

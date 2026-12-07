@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import useSWR from "swr";
-import { ArrowLeft, BookOpen, Download, FolderDown, Loader2, X } from "lucide-react";
+import { ArrowLeft, Download, FolderDown, Loader2, MoreHorizontal, X } from "lucide-react";
 
 import { loadSession, type Session } from "../auth/session";
 import { actionErrorText, isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
@@ -10,6 +10,7 @@ import { isKnownFavorite, parseFavoriteFlag, recordFavoriteIds, setFavoriteId, s
 import Button from "../components/Button";
 import { useToast } from "../components/Toast";
 import { getImgBase } from "../config/endpoints";
+import { registerBackHandler } from "../platform/shell";
 import {
   clearCustomDir,
   copyIntoTree,
@@ -255,6 +256,9 @@ export default function ComicDetailPage(props: {
   const [comicPageLoading, setComicPageLoading] = useState(false);
   const [cacheDownloading, setCacheDownloading] = useState(false);
   const [cacheProgress, setCacheProgress] = useState<{ done: number; total: number; failed: number } | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportImages, setExportImages] = useState(true);
@@ -672,6 +676,35 @@ export default function ComicDetailPage(props: {
     }
   }, [album, chapters, coverUrl, props.onAuthExpired, props.session.cookies, rootAid, showToast]);
 
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const dismiss = () => {
+      setMoreMenuOpen(false);
+      moreButtonRef.current?.focus();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !moreMenuRef.current?.contains(event.target)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      dismiss();
+    };
+    const unregisterBack = registerBackHandler(() => {
+      dismiss();
+      return true;
+    });
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      unregisterBack();
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreMenuOpen]);
+
   // Destination shown in the export panel.
   useEffect(() => {
     if (!exportOpen) return;
@@ -887,7 +920,7 @@ export default function ComicDetailPage(props: {
   return (
     <div className="safe-area-top safe-area-bottom min-h-screen bg-zinc-100 p-4 text-zinc-900 sm:p-6">
       <div className="mx-auto flex w-full min-w-0 max-w-[900px] flex-col gap-4">
-        <div className="flex flex-col gap-3 rounded-lg bg-white px-4 py-4 md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-col gap-3 rounded-lg bg-white px-4 py-4">
           {/* Hero: a small cover next to the metadata reads as "this work" far
               faster than a bare title block did. */}
           <div className="flex min-w-0 flex-1 gap-3.5">
@@ -923,53 +956,63 @@ export default function ComicDetailPage(props: {
               <div className="break-words text-[13px] text-zinc-500">{authorText || null}</div>
             </div>
           </div>
-          <div className="flex flex-wrap gap-2 md:justify-end">
-            <Button
-              className="h-9 rounded-pill bg-zinc-900 px-3.5 text-[13px] font-medium text-white hover:bg-zinc-800 disabled:opacity-60"
-              disabled={!album || !chapters.length}
-              onClick={startOrResumeReading}
-            >
-              <BookOpen className="h-4 w-4" />
-              {progressChapter ? "继续阅读" : isSingle ? "开始阅读" : "从第1话开始"}
-            </Button>
+          <div className="flex items-center gap-2">
             <button
               type="button"
               aria-label="返回"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-pill border border-zinc-300 text-zinc-500 hover:text-zinc-900"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-pill border border-zinc-300 text-zinc-500 hover:text-zinc-900"
               onClick={props.onBack}
             >
               <ArrowLeft className="h-4 w-4" />
             </button>
-            <Button
-              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
-              disabled={cacheDownloading || !album}
-              loading={cacheDownloading}
-              onClick={cacheAll}
-            >
-              <span className="inline-flex items-center gap-1">
-                {!cacheDownloading ? <Download className="h-4 w-4" /> : null}
-                {cacheDownloading && cacheProgress
-                  ? cacheProgress.total > 0
-                    ? `缓存 ${cacheProgress.done}/${cacheProgress.total}`
-                    : "准备缓存"
-                  : "一键缓存"}
-              </span>
-            </Button>
-            {adapter.capabilities.exportAlbum ? (
-              <Button
-                className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
-                disabled={!album || exportBusy}
-                loading={exportBusy}
-                onClick={() => setExportOpen((v) => !v)}
+            <div className="relative flex shrink-0" ref={moreMenuRef}>
+              <button
+                ref={moreButtonRef}
+                type="button"
+                aria-label="更多操作"
+                aria-expanded={moreMenuOpen}
+                className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-pill border border-zinc-300 text-zinc-500 hover:text-zinc-900"
+                onClick={() => setMoreMenuOpen((open) => !open)}
               >
-                <span className="inline-flex items-center gap-1">
-                  {!exportBusy ? <FolderDown className="h-4 w-4" /> : null}
-                  导出
-                </span>
-              </Button>
-            ) : null}
+                <MoreHorizontal className="h-4 w-4" />
+                {cacheDownloading ? (
+                  <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-accent" aria-hidden="true" />
+                ) : null}
+              </button>
+              {moreMenuOpen ? (
+                <div className="absolute left-0 top-full z-20 mt-1 flex min-w-max flex-col rounded-lg border border-zinc-200 bg-white p-1 shadow-lg">
+                  <Button
+                    className="h-9 !justify-start rounded-md px-3 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
+                    disabled={!album}
+                    loading={cacheDownloading}
+                    onClick={cacheAll}
+                  >
+                    {!cacheDownloading ? <Download className="h-4 w-4" /> : null}
+                    {cacheDownloading
+                      ? cacheProgress?.total
+                        ? `缓存 ${cacheProgress.done}/${cacheProgress.total}`
+                        : "准备缓存"
+                      : "一键缓存"}
+                  </Button>
+                  {adapter.capabilities.exportAlbum ? (
+                    <Button
+                      className="h-9 !justify-start rounded-md px-3 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
+                      disabled={!album}
+                      loading={exportBusy}
+                      onClick={() => {
+                        setExportOpen((open) => !open);
+                        setMoreMenuOpen(false);
+                      }}
+                    >
+                      {!exportBusy ? <FolderDown className="h-4 w-4" /> : null}
+                      导出
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
             <Button
-              className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
+              className="h-9 shrink-0 whitespace-nowrap rounded-pill border border-zinc-300 px-3 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
               disabled={!album || (toggleBusy && !adapter.capabilities.favoriteFolders)}
               onClick={() => {
                 // Sources with folder-style collections open the sheet; the
@@ -978,11 +1021,19 @@ export default function ComicDetailPage(props: {
                 else void toggleFavorite();
               }}
             >
-              {adapter.capabilities.favoriteFolders
-                ? isFavorite
-                  ? "已收藏 · 移动"
-                  : "收藏"
-                : "收藏"}
+              {isFavorite ? (
+                <span>
+                  已收藏
+                  {adapter.capabilities.favoriteFolders ? <span className="hidden sm:inline"> · 移动</span> : null}
+                </span>
+              ) : "收藏"}
+            </Button>
+            <Button
+              className="ml-auto h-9 shrink-0 whitespace-nowrap rounded-pill bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-800 disabled:opacity-60"
+              disabled={!album || !chapters.length}
+              onClick={startOrResumeReading}
+            >
+              {progressChapter ? "继续阅读" : isSingle ? "开始阅读" : "从第1话开始"}
             </Button>
           </div>
         </div>

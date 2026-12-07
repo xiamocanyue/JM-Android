@@ -28,12 +28,18 @@ export type VolumeKeyHandler = (delta: 1 | -1) => void;
 /** Returns true when it dealt with the back gesture itself. */
 export type BackHandler = () => boolean;
 
+type ShellWindow = Window & {
+  JMShell?: ShellBridge;
+  __jmConsumeBack?: () => boolean;
+  __jmVolumeKey?: (delta: number) => void;
+};
+
 const KEYBOARD_OPEN_CLASS = "jm-keyboard-open";
 /** Mirrors the plugin's `--keyboard-height`, in CSS pixels. */
 const KEYBOARD_HEIGHT_VAR = "--jm-keyboard-height";
 
 export function shellBridge(): ShellBridge | null {
-  const bridge = (window as unknown as { JMShell?: ShellBridge }).JMShell;
+  const bridge = (window as ShellWindow).JMShell;
   return bridge ?? null;
 }
 
@@ -74,6 +80,10 @@ export function setKeepScreenOn(enabled: boolean): void {
 
 let volumeHandler: VolumeKeyHandler | null = null;
 
+function dispatchVolumeKey(delta: number): void {
+  volumeHandler?.(delta >= 0 ? 1 : -1);
+}
+
 /**
  * The Android back button / gesture, newest registration first.
  *
@@ -88,6 +98,7 @@ const backHandlers: BackHandler[] = [];
 
 export function registerBackHandler(handler: BackHandler): () => void {
   backHandlers.push(handler);
+  (window as ShellWindow).__jmConsumeBack = consumeBack;
   const bridge = shellBridge();
   if (typeof bridge?.setBackInterception === "function") {
     try {
@@ -131,6 +142,7 @@ export function consumeBack(): boolean {
  */
 export function setVolumeKeyPaging(handler: VolumeKeyHandler | null): void {
   volumeHandler = handler;
+  (window as ShellWindow).__jmVolumeKey = dispatchVolumeKey;
   const bridge = shellBridge();
   if (typeof bridge?.setVolumeKeyPaging === "function") {
     try {
@@ -157,28 +169,18 @@ export function keyboardHeight(): number {
 }
 
 /**
- * Wires the shell up. Returns a cleanup function. On non-Android platforms this
- * installs nothing and returns a no-op.
+ * Wires the shell up and returns a cleanup function.
  */
 export function initShell(): () => void {
-  const bridge = shellBridge();
-  if (!bridge) return () => {};
+  const shellWindow = window as ShellWindow;
+  shellWindow.__jmConsumeBack = consumeBack;
+  shellWindow.__jmVolumeKey = dispatchVolumeKey;
 
+  const bridge = shellBridge();
   const root = document.documentElement;
   // Lets CSS target the Android shell only (see the 16px field rule: WebView
   // zooms the whole page when a focused control is smaller than that).
-  root.dataset.shell = "android";
-
-  // The volume keys are delivered to `window.__jmVolumeKey`; the native side
-  // answers "is anyone listening" with the handler we register here.
-  (window as unknown as { __jmVolumeKey?: (delta: number) => void }).__jmVolumeKey = (delta) => {
-    if (!volumeHandler) return;
-    volumeHandler(delta >= 0 ? 1 : -1);
-  };
-
-  // Same idea for the back gesture: native calls this and only falls back to
-  // WebView history when it returns false.
-  (window as unknown as { __jmConsumeBack?: () => boolean }).__jmConsumeBack = consumeBack;
+  if (bridge) root.dataset.shell = "android";
 
   /**
    * `tauri-plugin-edge-to-edge` reports the keyboard through `safeAreaChanged`
@@ -222,8 +224,9 @@ export function initShell(): () => void {
     document.removeEventListener("focusin", onFocusIn);
     delete root.dataset.shell;
     root.classList.remove(KEYBOARD_OPEN_CLASS);
-    delete (window as unknown as { __jmConsumeBack?: () => boolean }).__jmConsumeBack;
     setVolumeKeyPaging(null);
+    delete shellWindow.__jmConsumeBack;
+    delete shellWindow.__jmVolumeKey;
     setKeepScreenOn(false);
     setImmersive(false);
   };
