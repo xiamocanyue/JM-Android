@@ -21,7 +21,7 @@ export default function HomeRecommendStrip({
   const stripRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (stripRef.current) stripRef.current.scrollLeft = 0;
-  }, [items]);
+  }, [items[0]?.aid]);
 
   if (!visible) return null;
 

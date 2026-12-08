@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import useSWR from "swr";
 import { ChevronRight, RefreshCw } from "lucide-react";
@@ -18,7 +18,10 @@ import VirtualGrid from "../components/VirtualGrid";
 import { getImgBase } from "../config/endpoints";
 import { useAlbumFeed, type AlbumEntry, type AlbumFeedPage, type AlbumFeedSnapshot } from "../hooks/useAlbumFeed";
 import { type ViewMode, usePersistedViewMode } from "../hooks/usePersistedViewMode";
-import { getFavoriteRecommendations, type RecommendedAlbum } from "../recommend/favoriteRecommend";
+import {
+  getFavoriteRecommendations, getRecommendPreferenceVersion, subscribeRecommendPreferences,
+  type RecommendationResult, type RecommendedAlbum,
+} from "../recommend/favoriteRecommend";
 import { readStorage, writeStorage } from "../utils/storage";
 
 type RawRecord = Record<string, unknown>;
@@ -385,7 +388,7 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
 }) {
   const [searchParams] = useSearchParams();
   const searchActive = searchParams.get("search") === "1" || searchParams.has("q");
-  const uid = String(session.user.uid);
+  const uid = String(session.user.uid).trim();
   const [homeFilter, setHomeFilter] = useState<HomeFilter>(() => {
     const stored = readStorage("jm_home_filter");
     return HOME_FILTERS.find((filter) => filter === stored) ?? "全部";
@@ -398,15 +401,34 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
   }, [homeFilter]);
 
   const accountSession = isAccountSession(session);
-  const recommendationRefresh = useRef<{ uid: string; forceFavoritesRefresh: boolean } | null>(null);
-  const { data, error, isLoading, isValidating, mutate: mutateRecommendations } = useSWR(
-    !searchActive && accountSession ? ["home-recommend", uid] : null,
+  const recommendPrefVersion = useSyncExternalStore(
+    subscribeRecommendPreferences, () => getRecommendPreferenceVersion(uid),
+  );
+  const recommendationScope = !searchActive && accountSession ? `${uid}:${recommendPrefVersion}` : null;
+  const activeRecommendationScope = useRef(recommendationScope);
+  useLayoutEffect(() => { activeRecommendationScope.current = recommendationScope; }, [recommendationScope]);
+  const recommendationRefresh = useRef<{ scope: string; forceFavoritesRefresh: boolean } | null>(null);
+  const lastRecommendationRefresh = useRef<{ scope: string; completedAt: number } | null>(null);
+  const { data, error, isLoading, isValidating, mutate: mutateRecommendations } = useSWR<RecommendationResult>(
+    recommendationScope !== null ? ["home-recommend", uid, recommendPrefVersion] : null,
     () => {
-      const refresh = recommendationRefresh.current?.uid === uid ? recommendationRefresh.current : null;
-      return retryAfterAuthRefresh(
-        () => getFavoriteRecommendations(loadSession() ?? session, Boolean(refresh), refresh?.forceFavoritesRefresh),
-        onAuthExpired,
-      );
+      const refresh = recommendationRefresh.current?.scope === recommendationScope ? recommendationRefresh.current : null;
+      const isCurrent = () => activeRecommendationScope.current === recommendationScope &&
+        getRecommendPreferenceVersion(uid) === recommendPrefVersion;
+      return retryAfterAuthRefresh(() => {
+        if (!isCurrent() || (refresh && recommendationRefresh.current !== refresh)) {
+          throw new DOMException("Recommendation request superseded", "AbortError");
+        }
+        const current = loadSession();
+        if (isAccountSession(current) && String(current.user.uid).trim() !== uid) {
+          throw new DOMException("Recommendation account changed", "AbortError");
+        }
+        return getFavoriteRecommendations(current ?? session, Boolean(refresh), refresh?.forceFavoritesRefresh, {
+          onUpdate: (updatedResult) => {
+            if (isCurrent()) void mutateRecommendations(updatedResult, { revalidate: false });
+          },
+        });
+      }, onAuthExpired);
     },
     {
       revalidateOnFocus: false,
@@ -417,18 +439,24 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
 
   const refreshRecommendations = async (forceFavoritesRefresh: boolean) => {
     const pending = recommendationRefresh.current;
-    if (!accountSession || (pending?.uid === uid && (!forceFavoritesRefresh || pending.forceFavoritesRefresh))) return;
-    const request = { uid, forceFavoritesRefresh };
+    const last = lastRecommendationRefresh.current;
+    if (recommendationScope === null ||
+      (pending?.scope === recommendationScope && (!forceFavoritesRefresh || pending.forceFavoritesRefresh)) ||
+      (!forceFavoritesRefresh && last?.scope === recommendationScope && Date.now() - last.completedAt < 2000)) return;
+    const request = { scope: recommendationScope, forceFavoritesRefresh };
     recommendationRefresh.current = request;
     try {
       // Revalidation uses SWR's error state and retains any existing data on failure.
       await mutateRecommendations();
     } finally {
-      if (recommendationRefresh.current === request) recommendationRefresh.current = null;
+      if (recommendationRefresh.current === request) {
+        recommendationRefresh.current = null;
+        lastRecommendationRefresh.current = { scope: request.scope, completedAt: Date.now() };
+      }
     }
   };
 
-  const refreshing = isValidating && recommendationRefresh.current?.uid === uid;
+  const refreshing = isValidating && recommendationRefresh.current?.scope === recommendationScope;
   const errorText = error ? requestErrorText(error).trim().split(/\r?\n/, 1)[0].slice(0, 120) || "推荐加载失败" : undefined;
 
   return (

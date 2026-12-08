@@ -566,6 +566,10 @@ function AppRoutes() {
   );
 
   const onLoggedIn = useCallback((s: Session) => {
+    const previous = sessionRef.current;
+    if (isAccountSession(previous) && String(previous.user.uid).trim() !== String(s.user.uid).trim()) {
+      clearFavoriteRecommendationProfile(String(previous.user.uid).trim());
+    }
     silentLoginAttemptsRef.current = [];
     lastSilentLoginSuccessRef.current = null;
     lastAuthExpiredToastRef.current = null;

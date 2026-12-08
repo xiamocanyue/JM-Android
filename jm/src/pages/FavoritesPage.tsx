@@ -195,7 +195,7 @@ function FavoriteItem(props: {
 
 export default function FavoritesPage(props: FavoritesProps) {
   const [params, setParams] = useSearchParams();
-  const sessionUid = String(props.session.user.uid);
+  const sessionUid = String(props.session.user.uid).trim();
   const folderCache = useRef<{ sessionUid: string; folders: Folder[] } | null>(null);
   const folder = params.get("folder")?.trim() || "0";
   const sort = params.get("sort") === "mp" ? "mp" : "mr";
@@ -237,6 +237,13 @@ function FavoriteFolder(props: FavoritesProps & {
   const { session, sessionUid, favoriteFolderId, favoriteSort, feedKey } = props;
   const cookiesRef = useRef(session.cookies);
   cookiesRef.current = session.cookies;
+  const getCookies = useCallback(() => {
+    const current = loadSession();
+    if (current && String(current.user.uid).trim() !== sessionUid) {
+      throw new DOMException("Favorites account changed", "AbortError");
+    }
+    return current?.cookies ?? cookiesRef.current;
+  }, [sessionUid]);
   const [viewMode, setViewMode] = usePersistedViewMode("jm_view_favorites");
   const readProgress = useMemo(() => new Map(
     getAllReadProgress().filter((item) => item.source === "jm").map((item) => [item.aid, item]),
@@ -248,12 +255,12 @@ function FavoriteFolder(props: FavoritesProps & {
   const fetchPage = useCallback(async (page: number) => {
     const { invoke } = await import("@tauri-apps/api/core");
     const result = parseAlbumPage(await invoke("api_favorites", {
-      page: String(page), sort: favoriteSort, folderId: favoriteFolderId, cookies: loadSession()?.cookies ?? cookiesRef.current,
+      page: String(page), sort: favoriteSort, folderId: favoriteFolderId, cookies: getCookies(),
     }), "收藏");
     recordFavoriteIds(sessionUid, result.items.map((item) => item.aid));
     recordFavoriteAlbumMeta(sessionUid, result.items.map(({ aid, author }) => ({ aid, author })));
     return result;
-  }, [favoriteFolderId, favoriteSort, sessionUid]);
+  }, [favoriteFolderId, favoriteSort, getCookies, sessionUid]);
   const { feed, busy, failure, refresh, loadMore, retry, remove, reloadFolders } =
     useAlbumFeed(fetchPage, props.onAuthExpired, position?.feed);
   const favorites = feed.buffer.slice(0, feed.limit);
@@ -341,7 +348,7 @@ function FavoriteFolder(props: FavoritesProps & {
       const { invoke } = await import("@tauri-apps/api/core");
       const raw = await retryAfterAuthRefresh(() => invoke<any>("api_album", {
         id: aid,
-        cookies: loadSession()?.cookies ?? cookiesRef.current,
+        cookies: getCookies(),
       }), props.onAuthExpired);
       const series = Array.isArray(raw?.series) ? raw.series : [];
       const chapters =
@@ -385,14 +392,15 @@ function FavoriteFolder(props: FavoritesProps & {
     setCreateError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("api_favorite_folder_add", { name, cookies: cookiesRef.current });
+      await retryAfterAuthRefresh(() => invoke("api_favorite_folder_add", {
+        name, cookies: getCookies(),
+      }), props.onAuthExpired);
       favoriteFeedRevision.current += 1;
       closeCreate();
       showToast({ ok: true, text: "已新建收藏夹" });
       await reloadFolders();
     } catch (e) {
-      const refreshed = isAuthExpiredError(e) && await props.onAuthExpired();
-      const message = refreshed ? "登录已刷新，请重新操作" : requestErrorText(e);
+      const message = requestErrorText(e);
       setCreateError(message);
       if (!isAuthExpiredError(e)) showToast({ ok: false, text: message });
     } finally {
@@ -407,7 +415,9 @@ function FavoriteFolder(props: FavoritesProps & {
       const { invoke } = await import("@tauri-apps/api/core");
       if ("folder" in pendingDelete) {
         const { id } = pendingDelete.folder;
-        await invoke("api_favorite_folder_del", { folderId: id, cookies: cookiesRef.current });
+        await retryAfterAuthRefresh(() => invoke("api_favorite_folder_del", {
+          folderId: id, cookies: getCookies(),
+        }), props.onAuthExpired);
         favoriteFeedRevision.current += 1;
         setPendingDelete(null);
         props.folderCache.current = { sessionUid, folders: favoriteFolders.filter((folder) => folder.id !== id) };
@@ -415,7 +425,9 @@ function FavoriteFolder(props: FavoritesProps & {
         else await reloadFolders();
       } else {
         const { aid } = pendingDelete.item;
-        await invoke("api_favorite_toggle", { aid, cookies: cookiesRef.current });
+        await retryAfterAuthRefresh(() => invoke("api_favorite_toggle", {
+          aid, cookies: getCookies(),
+        }), props.onAuthExpired);
         setFavoriteId(sessionUid, aid, false);
         removeFavoriteAlbumMeta(sessionUid, aid);
         favoriteFeedRevision.current += 1;
@@ -424,10 +436,7 @@ function FavoriteFolder(props: FavoritesProps & {
         showToast({ ok: true, text: "已取消收藏" });
       }
     } catch (e) {
-      const refreshed = isAuthExpiredError(e) && await props.onAuthExpired();
-      if (!isAuthExpiredError(e) || refreshed) {
-        showToast({ ok: false, text: refreshed ? "登录已刷新，请重新操作" : requestErrorText(e) });
-      }
+      showToast({ ok: false, text: requestErrorText(e) });
     } finally {
       setDialogBusy(false);
     }
@@ -488,7 +497,7 @@ function FavoriteFolder(props: FavoritesProps & {
       let lastPageKey = "";
       let total: number | null = null;
       for (let page = 1; ; page += 1) {
-        const data = await fetchPage(page);
+        const data = await retryAfterAuthRefresh(() => fetchPage(page), props.onAuthExpired);
         for (const item of data.items) aids.add(item.aid);
         received += data.count;
         total = data.total ?? total;
@@ -498,8 +507,7 @@ function FavoriteFolder(props: FavoritesProps & {
       }
       setSelected(aids);
     } catch (e) {
-      const refreshed = isAuthExpiredError(e) && await props.onAuthExpired();
-      setBatchError(refreshed ? "登录已刷新，请重新选择" : requestErrorText(e));
+      setBatchError(requestErrorText(e));
     } finally {
       setSelectAllBusy(false);
     }
@@ -517,15 +525,14 @@ function FavoriteFolder(props: FavoritesProps & {
     try {
       for (const [index, aid] of aids.entries()) {
         try {
-          await action(aid);
+          await retryAfterAuthRefresh(() => action(aid), props.onAuthExpired);
           succeeded.add(aid);
           favoriteFeedRevision.current += 1;
         } catch (e) {
           if (isAuthExpiredError(e)) {
-            const refreshed = await props.onAuthExpired();
             if (removesItems && succeeded.size) remove(succeeded);
             setSelected(new Set(aids.filter((id) => !succeeded.has(id))));
-            setBatchError(refreshed ? "登录已刷新，请重试剩余项目" : requestErrorText(e));
+            setBatchError(requestErrorText(e));
             return;
           }
           failed.add(aid);
@@ -557,7 +564,7 @@ function FavoriteFolder(props: FavoritesProps & {
     setMovePanelOpen(false);
     await runBatch(
       `移动到「${folderName}」`,
-      (aid) => invoke("api_favorite_folder_move", { aid, folderId, cookies: cookiesRef.current }),
+      (aid) => invoke("api_favorite_folder_move", { aid, folderId, cookies: getCookies() }),
       favoriteFolderId !== "0",
     );
   };
@@ -565,7 +572,7 @@ function FavoriteFolder(props: FavoritesProps & {
   const batchUnfavorite = async () => {
     const { invoke } = await import("@tauri-apps/api/core");
     await runBatch("取消收藏", async (aid) => {
-      await invoke("api_favorite_toggle", { aid, cookies: cookiesRef.current });
+      await invoke("api_favorite_toggle", { aid, cookies: getCookies() });
       setFavoriteId(sessionUid, aid, false);
       removeFavoriteAlbumMeta(sessionUid, aid);
     }, true);

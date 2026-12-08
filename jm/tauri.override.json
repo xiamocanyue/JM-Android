@@ -1,11 +1,11 @@
 {
-  "version": "1.5.1",
+  "version": "1.5.2",
   "build": {
     "beforeBuildCommand": "node ./node_modules/typescript/bin/tsc && node ./node_modules/vite/bin/vite.js build"
   },
   "bundle": {
     "android": {
-      "versionCode": 1784900024
+      "versionCode": 1784900025
     }
   }
 }

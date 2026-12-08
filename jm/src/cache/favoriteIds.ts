@@ -6,16 +6,26 @@ const entriesByUid = new Map<string, Map<string, FavoriteEntry>>();
 const listenersByUid = new Map<string, Set<() => void>>();
 let lastChange = 0;
 
-function readEntries(saved: string | null): Map<string, FavoriteEntry> {
+export function normalizeFavoriteAid(value: string): string {
+  return typeof value === "string" && /^[1-9]\d*$/.test(value) ? value : "";
+}
+
+function readEntries(saved: string | null): { entries: Map<string, FavoriteEntry>; dirty: boolean } {
   const entries = new Map<string, FavoriteEntry>();
-  if (saved === null) return entries;
+  let dirty = false;
+  if (saved === null) return { entries, dirty };
   try {
     const parsed: unknown = JSON.parse(saved);
-    if (!Array.isArray(parsed)) return entries;
+    if (!Array.isArray(parsed)) return { entries, dirty };
     for (const pair of parsed) {
       if (!Array.isArray(pair)) continue;
-      const [aid, entry] = pair;
-      if (typeof aid !== "string" || !aid.trim() || typeof entry?.favorited !== "boolean") continue;
+      const [key, entry] = pair;
+      const aid = normalizeFavoriteAid(key);
+      if (!aid) {
+        dirty = true;
+        continue;
+      }
+      if (typeof entry?.favorited !== "boolean") continue;
       const changedAt = Number.isFinite(entry.changedAt) ? entry.changedAt as number : undefined;
       if (changedAt !== undefined) lastChange = Math.max(lastChange, changedAt);
       entries.set(aid, { favorited: entry.favorited, changedAt });
@@ -23,7 +33,7 @@ function readEntries(saved: string | null): Map<string, FavoriteEntry> {
   } catch {
     // Ignore a corrupt cache.
   }
-  return entries;
+  return { entries, dirty };
 }
 
 function trimEntries(entries: Map<string, FavoriteEntry>): void {
@@ -65,17 +75,18 @@ function entriesFor(uid: string): Map<string, FavoriteEntry> {
       // Both browser stores can be unavailable.
     }
   }
-  const entries = readEntries(saved ?? legacy);
+  const { entries, dirty } = readEntries(saved ?? legacy);
   const oversized = entries.size > maxEntriesPerUid;
   trimEntries(entries);
   entriesByUid.set(uid, entries);
-  if (legacy !== null && persist(uid, entries)) {
+  if (legacy !== null) {
     try {
-      sessionStorage.removeItem(key);
+      if (persist(uid, entries)) sessionStorage.removeItem(key);
+      else if (dirty || oversized) sessionStorage.setItem(key, JSON.stringify([...entries]));
     } catch {
-      // The migrated local copy takes precedence.
+      // The in-memory copy is already clean.
     }
-  } else if (saved !== null && oversized) {
+  } else if (dirty || oversized) {
     persist(uid, entries);
   }
   return entries;
@@ -105,7 +116,7 @@ export function recordFavoriteIds(uid: string, aids: Iterable<string>): void {
   const entries = entriesFor(uid);
   let changed = false;
   for (const value of aids) {
-    const aid = value.trim();
+    const aid = normalizeFavoriteAid(value);
     if (!aid || entries.get(aid)?.changedAt !== undefined) continue;
     // Reinsert learned IDs in observation order so trimming removes the oldest.
     entries.delete(aid);
@@ -117,7 +128,7 @@ export function recordFavoriteIds(uid: string, aids: Iterable<string>): void {
 
 export function setFavoriteId(uid: string, aid: string, favorited: boolean, aliases: readonly string[] = []): void {
   const entries = entriesFor(uid);
-  const ids = [aid, ...aliases].map((id) => id.trim()).filter(Boolean);
+  const ids = [aid, ...aliases].map(normalizeFavoriteAid).filter(Boolean);
   if (!ids.length) return;
   lastChange = Math.max(Date.now(), lastChange + 1);
   for (const id of ids) entries.set(id, { favorited, changedAt: lastChange });
@@ -129,7 +140,7 @@ export function getFavoriteOverride(uid: string, aids: readonly string[]): boole
   let changedAt = -Infinity;
   let favorited: boolean | null = null;
   for (const aid of aids) {
-    const entry = entries.get(aid.trim());
+    const entry = entries.get(normalizeFavoriteAid(aid));
     if (entry?.changedAt !== undefined && entry.changedAt > changedAt) {
       changedAt = entry.changedAt;
       favorited = entry.favorited;
@@ -140,7 +151,7 @@ export function getFavoriteOverride(uid: string, aids: readonly string[]): boole
 
 export function isKnownFavorite(uid: string, aids: readonly string[]): boolean | null {
   const entries = entriesFor(uid);
-  return getFavoriteOverride(uid, aids) ?? (aids.some((aid) => entries.get(aid.trim())?.favorited) ? true : null);
+  return getFavoriteOverride(uid, aids) ?? (aids.some((aid) => entries.get(normalizeFavoriteAid(aid))?.favorited) ? true : null);
 }
 
 export function applyFavoriteOverrides(uid: string, aids: ReadonlySet<string>): Set<string> {

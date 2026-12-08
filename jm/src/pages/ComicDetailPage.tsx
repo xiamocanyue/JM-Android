@@ -6,7 +6,7 @@ import { ArrowLeft, Download, FolderDown, Loader2, MoreHorizontal, X } from "luc
 import { isAccountSession, loadSession, type Session } from "../auth/session";
 import { actionErrorText, isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import { refreshCachedAlbums } from "../cache/cachedAlbums";
-import { isKnownFavorite, parseFavoriteFlag, recordFavoriteIds, setFavoriteId, subscribeFavoriteIds } from "../cache/favoriteIds";
+import { isKnownFavorite, normalizeFavoriteAid, parseFavoriteFlag, recordFavoriteIds, setFavoriteId, subscribeFavoriteIds } from "../cache/favoriteIds";
 import Button from "../components/Button";
 import { useToast } from "../components/Toast";
 import { getImgBase } from "../config/endpoints";
@@ -318,7 +318,10 @@ export default function ComicDetailPage(props: {
     [album, props.aid],
   );
   const rootAid = readingWork.workId || props.aid;
-  const favoriteAids = useMemo(() => [props.aid, rootAid, ...readingWork.aliases], [props.aid, readingWork.aliases, rootAid]);
+  const favoriteAids = useMemo(
+    () => [props.aid, rootAid, ...readingWork.aliases].map(normalizeFavoriteAid).filter(Boolean),
+    [props.aid, readingWork.aliases, rootAid],
+  );
   const subscribeFavorites = useCallback((listener: () => void) => subscribeFavoriteIds(uid, listener), [uid]);
   const getKnownFavorite = useCallback(() => isKnownFavorite(uid, favoriteAids), [favoriteAids, uid]);
   const knownFavorite = useSyncExternalStore(subscribeFavorites, getKnownFavorite);

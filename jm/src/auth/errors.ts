@@ -1,3 +1,5 @@
+import { isAccountSession, loadSession, type Session } from "./session";
+
 export function isAuthExpiredError(e: unknown): boolean {
   const msg = e instanceof Error ? e.message : String(e);
   if (/\b(?:HTTP_STATUS|API_CODE)=401\b/.test(msg)) return true;
@@ -20,14 +22,32 @@ export async function actionErrorText(error: unknown, onAuthExpired: () => Promi
   return requestErrorText(error);
 }
 
+function sessionFingerprint(session: Session | null): string {
+  return session ? JSON.stringify([session.user.uid, session.savedAt, session.cookies.AVS]) : "";
+}
+
+export async function refreshSessionForRetry(
+  previous: Session | null,
+  onAuthExpired: () => void | Promise<boolean>,
+): Promise<boolean> {
+  const uid = isAccountSession(previous) ? String(previous.user.uid).trim() : null;
+  const sameAccount = (current: Session | null) =>
+    uid === null || (isAccountSession(current) && String(current.user.uid).trim() === uid);
+  const current = loadSession();
+  if (!sameAccount(current)) return false;
+  if (isAccountSession(current) && sessionFingerprint(current) !== sessionFingerprint(previous)) return true;
+  return await onAuthExpired() === true && sameAccount(loadSession());
+}
+
 export async function retryAfterAuthRefresh<T>(
   request: () => Promise<T>,
-  onAuthExpired: () => Promise<boolean>,
+  onAuthExpired: () => void | Promise<boolean>,
 ): Promise<T> {
+  const previous = loadSession();
   try {
     return await request();
   } catch (error) {
-    if (isAuthExpiredError(error) && await onAuthExpired()) return request();
+    if (isAuthExpiredError(error) && await refreshSessionForRetry(previous, onAuthExpired)) return request();
     throw error;
   }
 }

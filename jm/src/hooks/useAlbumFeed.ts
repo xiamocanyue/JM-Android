@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { isAuthExpiredError, requestErrorText } from "../auth/errors";
+import { isAuthExpiredError, refreshSessionForRetry, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
+import { loadSession } from "../auth/session";
 
 export type AlbumEntry = {
   aid: string;
@@ -123,12 +124,13 @@ export function useAlbumFeed(
     try {
       while (next.hasMore && buffer.length < limit && pagesFetched < maxPagesPerFill) {
         let page: AlbumFeedPage;
+        const previousSession = loadSession();
         try {
           page = await fetchPage(next.nextPage);
         } catch (error) {
           if (!isAuthExpiredError(error) || retriedAuth || activeRequest.current !== request) throw error;
           retriedAuth = true;
-          const refreshed = await onAuthExpired();
+          const refreshed = await refreshSessionForRetry(previousSession, onAuthExpired);
           if (activeRequest.current !== request) return;
           if (refreshed !== true) throw error;
           page = await fetchPage(next.nextPage);
@@ -199,7 +201,7 @@ export function useAlbumFeed(
   };
 
   const reloadFolders = async () => {
-    const { folders } = await fetchPage(1);
+    const { folders } = await retryAfterAuthRefresh(() => fetchPage(1), onAuthExpired);
     if (folders) update({ ...feedRef.current, folders });
   };
 

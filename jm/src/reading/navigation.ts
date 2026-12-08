@@ -97,7 +97,8 @@ export function createReadingWork(
 ): ReadingWork {
   const requested = toNavigationId(requestedAid);
   const albumId = toNavigationId(album?.id);
-  const seriesId = toNavigationId(album?.series_id);
+  const rawSeriesId = toNavigationId(album?.series_id);
+  const seriesId = /^[1-9]\d*$/.test(rawSeriesId) ? rawSeriesId : "";
   const title = typeof album?.name === "string" ? album.name.trim() : "";
   const tags = Array.isArray(album?.tags)
     ? [
