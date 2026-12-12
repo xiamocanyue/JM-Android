@@ -107,6 +107,14 @@ export function indexProgress(rows: ReadProgress[]) {
   return index;
 }
 
+let syncVersion = 0;
+const syncListeners = new Set<() => void>();
+export function getProgressSyncVersion() { return syncVersion; }
+export function subscribeProgressSync(listener: () => void) {
+  syncListeners.add(listener);
+  return () => { syncListeners.delete(listener); };
+}
+
 export async function initializeProgress(uid: string) {
   selectReader(uid);
   const rows = await invoke<ReadProgress[]>("api_read_progress_list", { uid });
@@ -116,6 +124,8 @@ export async function initializeProgress(uid: string) {
     .map(([key, row]) => ({ ...row, aid: row.aid || key.slice(3) }));
   const merged = indexProgress([...local, ...rows]);
   if (!saveAll(merged)) throw Error("阅读进度同步失败，请检查本地存储空间");
+  syncVersion++;
+  for (const notify of syncListeners) notify();
 }
 
 export async function replaceProgress(rows: ReadProgress[]) {

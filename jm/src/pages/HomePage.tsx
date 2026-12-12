@@ -1,3 +1,4 @@
+import { getProgressSyncVersion, subscribeProgressSync } from "../reading/progress";
 import { feedSnapshots, loadHomeFeed, saveHomeFeed } from "../cache/homeFeed";
 import { validAlbum } from "../sources/albumGuard";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
@@ -21,7 +22,7 @@ import { getImgBase } from "../config/endpoints";
 import { useAlbumFeed, type AlbumEntry, type AlbumFeedPage } from "../hooks/useAlbumFeed";
 import { type ViewMode, usePersistedViewMode } from "../hooks/usePersistedViewMode";
 import {
-  getFavoriteRecommendations, recommendationPreview, getRecommendPreferenceVersion, subscribeRecommendPreferences,
+  getFavoriteRecommendations, recommendationPreview, visibleRecommendations, getRecommendPreferenceVersion, subscribeRecommendPreferences,
   type RecommendationResult, type RecommendedAlbum,
 } from "../recommend/favoriteRecommend";
 import { readStorage, writeStorage } from "../utils/storage";
@@ -29,7 +30,8 @@ import { readStorage, writeStorage } from "../utils/storage";
 type RawRecord = Record<string, unknown>;
 
 /** Top-level categories offered as a filter row on 发现. */
-const HOME_FILTERS = ["全部", "日漫", "同人", "单行本"] as const;
+const HOME_FILTERS = ["全部", "短篇", "同人", "单行本"] as const;
+const CATEGORY_SLUG = { 全部: "0", 短篇: "short", 同人: "doujin", 单行本: "single" } as const;
 const FEED_MODES = [
   { label: "最新", sort: "mr" },
   { label: "日榜", sort: "mv_t" },
@@ -104,18 +106,17 @@ function normalizeCover(src: string, aid: string): string {
   return aid ? `${base}/media/albums/${aid}_3x4.jpg` : "";
 }
 
-function normalizeFeedItem(item: RawRecord, idx: number): AlbumEntry & { category: string } {
+function normalizeFeedItem(item: RawRecord, idx: number): AlbumEntry {
   const aid = pickText(item, ["id", "aid", "album_id", "albumId", "comic_id", "comicId"]);
   const title =
     pickText(item, ["name", "title", "album_name", "albumName", "album_title", "albumTitle", "comic_name"]) ||
     (aid ? `JM${aid}` : `作品 ${idx + 1}`);
   const author = pickText(item, ["author", "authors", "author_name", "authorName"]);
-  const category = toText([item.category, item.category_title, item.categoryTitle, item.category_sub, item.tags]);
   const coverUrl = normalizeCover(
     pickText(item, ["cover", "cover_url", "coverUrl", "image", "image_url", "imageUrl", "thumb", "thumbnail"]),
     aid,
   );
-  return { aid, title, author, category, coverUrl };
+  return { aid, title, author, coverUrl };
 }
 
 function HomeFeedSkeleton(props: { viewMode: ViewMode }) {
@@ -173,12 +174,25 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
   const [initial] = useState(() => position?.feed ?? loadHomeFeed(feedKey));
   const [viewMode, setViewMode] = usePersistedViewMode(HOME_VIEW_KEY, "card");
   const latest = mode.sort === "mr";
-  const filtered = latest && homeFilter !== "全部";
+  const category = latest ? CATEGORY_SLUG[homeFilter] : "0";
+  const owner = String(session.user.uid ?? "guest").trim() || "guest";
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const fetchPage = useCallback(async (page: number): Promise<AlbumFeedPage> => {
     const { invoke } = await import("@tauri-apps/api/core");
-    const raw = await invoke<unknown>("api_category_search", {
-      category: "0", sort: mode.sort, page: String(page), cookies: loadSession()?.cookies ?? cookiesRef.current,
+    // Official filters use slugs. The display label 单行本 is returned as 單本.
+    const request = () => invoke<unknown>("api_category_search", {
+      category, sort: mode.sort, page: String(page), cookies: loadSession()?.cookies ?? cookiesRef.current,
+    });
+    const raw = await request().catch(async (error: unknown) => {
+      if (category === "0" || !/HTTP(?:_STATUS=| )5\d\d\b/i.test(requestErrorText(error))) throw error;
+      await new Promise(resolve => setTimeout(resolve, 600));
+      if (!mounted.current || String(loadSession()?.user.uid ?? "guest").trim() !== owner) throw error;
+      return request();
     });
     const list = extractList(raw);
     const cards = list.filter(isRecord).map((row, index) => {
@@ -189,32 +203,29 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
         !["content","list","data","albums","items","results"].some(key => Array.isArray(raw[key]) || isRecord(raw[key]))))) {
       throw Error("作品列表数据异常，请刷新重试");
     }
-    const items = cards.filter(({ category }) =>
-      (!filtered || category.replace(/單行本/g, "单行本").includes(homeFilter)));
     const rawTotal = isRecord(raw) ? raw.total : undefined;
     const total = typeof rawTotal === "number" || (typeof rawTotal === "string" && rawTotal.trim())
       ? Number(rawTotal)
       : NaN;
     return {
-      items,
+      items: cards,
       count: list.length,
       total: Number.isFinite(total) && total >= 0 ? total : null,
-      // An unmatched page can still lead to matches on later server pages.
       pageKey: cards.map(({ aid }) => aid).join(","),
     };
-  }, [filtered, homeFilter, mode.sort]);
+  }, [category, owner, mode.sort]);
 
   const { feed, busy, failure, refresh: refreshFeed, loadMore, retry } = useAlbumFeed(
     fetchPage, onAuthExpired, initial, {
-      maxPagesPerFill: filtered ? 5 : 4, firstScreenSize: 6, revalidate: !position,
+      maxPagesPerFill: 2, firstScreenSize: 6, revalidate: !position,
     },
   );
   useEffect(() => {
     if (!busy && !failure && feed !== initial) saveHomeFeed(feedKey,feed);
   },[feedKey,feed,busy,failure,initial]);
   const cards = feed.buffer.slice(0, feed.limit);
-  // A sparse filter can leave the footer in view after every batch.
-  const needsManualContinuation = filtered && !busy && !failure && feed.hasMore && cards.length < 6;
+  // A small server page can leave the footer in view after every batch.
+  const needsManualContinuation = category !== "0" && !busy && !failure && feed.hasMore && cards.length < 6;
   const latestFeed = useRef(feed);
   const scrollY = useRef(position?.scrollY ?? 0);
   const savePosition = useCallback(() => {
@@ -369,7 +380,7 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
       ) : busy ? (
         <HomeFeedSkeleton viewMode={viewMode} />
       ) : !feed.hasMore && !failure ? (
-        filtered ? (
+        category !== "0" ? (
           <EmptyState
             title={`没有“${homeFilter}”分类的作品`}
             action={<button type="button" onClick={() => onFilterChange("全部")} className={REFRESH_BUTTON}>清除筛选</button>}
@@ -405,10 +416,11 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
   const uid = String(session.user.uid ?? "guest").trim() || "guest";
   const [homeFilter, setHomeFilter] = useState<HomeFilter>(() => {
     const stored = readStorage("jm_home_filter");
+    if (stored === "日漫") return "短篇";
     return HOME_FILTERS.find((filter) => filter === stored) ?? "全部";
   });
   const [mode, setMode] = useState(() => lastModeByUid.get(uid) ?? FEED_MODES[0]);
-  const feedKey = JSON.stringify([uid,mode.sort,homeFilter]);
+  const feedKey = JSON.stringify([uid,mode.sort,mode.sort === "mr" ? CATEGORY_SLUG[homeFilter] : "0"]);
 
   useEffect(() => {
     writeStorage("jm_home_filter", homeFilter);
@@ -453,6 +465,11 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
       shouldRetryOnError: false,
     },
   );
+
+  const syncVersion = useSyncExternalStore(subscribeProgressSync, getProgressSyncVersion);
+  const recommendedItems = useMemo(() => data?.items.length && recommendationScope
+    ? visibleRecommendations(uid, data.items) : EMPTY_RECOMMENDATIONS,
+    [data, recommendationScope, uid, syncVersion]);
 
   const refreshRecommendations = async (forceFavoritesRefresh: boolean) => {
     const pending = recommendationRefresh.current;
@@ -501,7 +518,7 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
           recommendations={(openComic) => (
             <HomeRecommendStrip
               visible={accountSession}
-              items={data?.items ?? EMPTY_RECOMMENDATIONS}
+              items={recommendedItems}
               loading={isLoading}
               refreshing={refreshing}
               errorText={errorText}

@@ -69,9 +69,9 @@ test("进度查询慢时首页先显示，点进详情须等进度合并", async
 test("分类首屏只取需要的页，滚动后再取下一页", async ({ page }) => {
   await page.setViewportSize({width:390,height:660});
   await installTauriMock(page, {
-    latestItems: Array.from({length:40},(_,i)=>({
-      id:String(501+i),name:"分类项"+i,author:"A",category:{title:i%2?"短篇":"同人"}
-    })), categoryPageSize:20
+    categorySearchItemsBySlug: {doujin: Array.from({length:40},(_,i)=>({
+      id:String(501+i),name:"分类项"+i,author:"A",category:{title:"同人"}
+    }))}, categoryPageSize:20
   });
   await page.addInitScript(() => localStorage.jm_home_filter="同人");
   await page.goto(home);
@@ -122,10 +122,10 @@ test("相同封面合并请求，切换榜单回到首页复用封面", async ({
 });
 
 test("稀疏分类首条匹配立即显示，无需等下一页返回", async ({page}) => {
-  await installTauriMock(page,{ latestItems:[
+  await installTauriMock(page,{ categorySearchItemsBySlug:{doujin:[
     {id:"301",name:"首条匹配",author:"A",category:{title:"同人"}},
     {id:"302",name:"第二条匹配",author:"B",category:{title:"同人"}}
-  ], categoryPageSize:1 });
+  ]}, categoryPageSize:1 });
   await page.addInitScript(() => {
     localStorage.jm_home_filter="同人";
     const w=window as any;

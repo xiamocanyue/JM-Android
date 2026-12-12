@@ -78,6 +78,14 @@ function normalizedTags(value: unknown): string[] | undefined {
   return [...tags.values()];
 }
 
+// A malformed response is not evidence that the work has no blocked tags.
+function albumTags(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return;
+  const labels = raw.map(tag => typeof tag === "string" ? tag : tag?.name ?? tag?.title);
+  if (labels.some(tag => typeof tag !== "string" || !tag.trim())) return;
+  return normalizedTags(labels);
+}
+
 function splitAuthors(value: unknown): string[] {
   const names = new Map<string, string>();
   for (const entry of Array.isArray(value) ? value : [value]) {
@@ -196,6 +204,11 @@ function mergeTagPreferences(incoming: TagPreferences, preferPriority: boolean, 
   );
 }
 
+export function muteRecommendTags(uid: string, labels: string[]): boolean {
+  const tags = normalizedTags(labels);
+  return !!tags?.length && mergeTagPreferences({ [uid]: tags }, false);
+}
+
 export function muteRecommendTag(uid: string, tag: string): boolean {
   const key = normalizeAuthorKey(tag);
   if (!key || getMutedRecommendTags(uid).some((entry) => normalizeAuthorKey(entry) === key)) return false;
@@ -299,7 +312,8 @@ function writeAlbumTagsCache(key: string, tags: string[]): void {
 export function saveAlbumTagsCache(aid: string | number, tags: readonly string[], uid?: string): void {
   const key = String(aid).trim();
   if (!/^\d+$/.test(key)) return;
-  const normalized = normalizedTags(tags) ?? [];
+  const normalized = albumTags(tags);
+  if (!normalized) return;
   writeAlbumTagsCache(key, normalized);
   const session = uid === undefined ? loadSession() : null;
   const accountUid = uid ?? (isAccountSession(session) ? String(session.user.uid).trim() : undefined);
@@ -415,7 +429,8 @@ function fillMissingTags(uid: string, aids: string[], cookies: Session["cookies"
       await Promise.allSettled(aids.slice(index, index + 2).map(async (aid) => {
         const album = await invoke<{ tags?: unknown }>("api_album", { id: aid, cookies });
         signal.throwIfAborted();
-        const tags = normalizedTags(album?.tags) ?? [];
+        const tags = albumTags(album?.tags);
+        if (!tags) return;
         writeAlbumTagsCache(aid, tags);
         if (Object.prototype.hasOwnProperty.call(readProfile(uid), aid)) mergeFavoriteMeta(uid, [{ aid, tags }]);
       }));
@@ -544,7 +559,7 @@ function collectRecommendations(
   for (const item of candidates) {
     const aid = normalizeFavoriteAid(search.itemId(item));
     if (!aid || seen.has(aid) || isKnownFavorite(uid, [aid]) === true) continue;
-    if (muted.size && normalizedTags((item as { tags?: unknown } | null)?.tags)
+    if (muted.size && albumTags((item as { tags?: unknown } | null)?.tags)
       ?.some((tag) => muted.has(normalizeAuthorKey(tag)))) continue;
     seen.add(aid);
     fresh.push({
@@ -600,10 +615,12 @@ async function recall(
   const queries: string[] = [];
   for (let lane = 0; tags.length && lane < (authors.length ? 2 : 3); lane += 1) {
     if (!tagPool.length) tagPool.push(...tags);
-    queries.push(tagPool.splice(weightedIndex(tagPool), 1)[0].tag);
+    // Guarantee one search for the first explicit preference, then vary the rest.
+    const index = lane === 0 && priorityTags.length ? 0 : weightedIndex(tagPool);
+    queries.push(tagPool.splice(index, 1)[0].tag);
   }
   if (authors.length) queries.push(authors[weightedIndex(authors)].name);
-  const results = await Promise.allSettled(queries.map(async (query) => {
+  const results = await Promise.allSettled([...new Set(queries)].map(async (query) => {
     const { sort } = RECALL_SORTS[weightedIndex(RECALL_SORTS)];
     const page = 1 + Math.floor(Math.random() * 5);
     const result = await search.fetchPage({ query, sort, page, cookies });
@@ -644,15 +661,21 @@ function filterCandidates(
   uid: string,
   muted: ReadonlySet<string>,
   excluded: ReadonlySet<string>,
+  requireVerified = false,
 ): RecommendedAlbum[] {
   const titleTerms = [...muted].filter((tag) => [...tag].length >= 2);
   const cache = muted.size ? readTagsCache() : {};
   const now = Date.now();
   return items.filter((item) => {
     if (!item?.aid || excluded.has(item.aid) || isKnownFavorite(uid, [item.aid]) === true) return false;
-    if (titleTerms.length && titleTerms.some((tag) => normalizeAuthorKey(item.title).includes(tag))) return false;
+    if (!muted.size) return true;
+    const title = normalizeAuthorKey(item.title);
+    if (titleTerms.some(tag => title.includes(tag))) return false;
+    if (typeof item.author === "string" && splitAuthors(item.author).some(name => muted.has(normalizeAuthorKey(name)))) return false;
     const entry = cache[item.aid];
-    return !isFresh(entry, now) || !normalizedTags(entry.tags)?.some((tag) => muted.has(normalizeAuthorKey(tag)));
+    const tags = isFresh(entry, now) ? albumTags(entry.tags) : undefined;
+    if (!tags) return !requireVerified;
+    return !tags.some(tag => muted.has(normalizeAuthorKey(tag)));
   });
 }
 
@@ -678,8 +701,9 @@ async function takeVerifiedCandidates(
     while (index < pool.items.length && batch.length < Math.min(concurrency, limit - accepted.length)) {
       const item = pool.items[index++];
       const entry = cache[item.aid];
-      if (isFresh(entry, now)) {
-        batch.push({ item, tags: normalizedTags(entry.tags) ?? [] });
+      const tags = isFresh(entry, now) ? albumTags(entry.tags) : undefined;
+      if (tags) {
+        batch.push({ item, tags });
       } else if (remainingRequests > 0) {
         batch.push({ item });
         remainingRequests -= 1;
@@ -697,7 +721,7 @@ async function takeVerifiedCandidates(
         ? current.cookies : session.cookies;
       const album = await invoke<{ tags?: unknown }>("api_album", { id: item.aid, cookies });
       signal.throwIfAborted();
-      const verified = normalizedTags(album?.tags);
+      const verified = albumTags(album?.tags);
       if (verified) saveAlbumTagsCache(item.aid, verified, uid);
       return verified;
     }));
@@ -719,6 +743,12 @@ async function takeVerifiedCandidates(
   return accepted;
 }
 
+// Recheck SWR results after progress finishes merging or a detail page is closed.
+export function visibleRecommendations(uid: string, items: RecommendedAlbum[]) {
+  const muted = new Set(getMutedRecommendTags(uid).map(normalizeAuthorKey));
+  return filterCandidates(items, uid, muted, readAids(), true);
+}
+
 // SWR can show the previous recommendations while it validates an expired result.
 // Never reuse a different account's preferences, or an old block list.
 export function recommendationPreview(uid: string): RecommendationResult | undefined {
@@ -729,7 +759,7 @@ export function recommendationPreview(uid: string): RecommendationResult | undef
   if (cached.prefKey !== prefKey) return;
   const valid = cached.items.filter(item=>typeof item?.title === "string" && typeof item.cover === "string" &&
     validAlbum(item.aid,item.title,item.author,item.cover));
-  const items = filterCandidates(valid,uid,muted,readAids()).slice(0, MAX_RECOMMENDATIONS);
+  const items = filterCandidates(valid,uid,muted,readAids(),true).slice(0, MAX_RECOMMENDATIONS);
   if (items.length) return {items,status:"ok"};
 }
 
@@ -765,8 +795,8 @@ export async function getFavoriteRecommendations(
   const currentCache = cached?.prefKey === prefKey ||
     (!muted.size && !priorityTags.length && cached?.prefKey === undefined);
   if (!refresh && currentCache && Array.isArray(cached?.items) && Date.now() - cached.savedAt < RECOMMEND_TTL) {
-    const items = filterCandidates(cached.items, uid, muted, readAids()).slice(0, MAX_RECOMMENDATIONS);
-    if (items.length) return { items, status: "ok" };
+    const items = filterCandidates(cached.items, uid, muted, readAids(), true).slice(0, MAX_RECOMMENDATIONS);
+    if (items.length && items.length === cached.items.length) return { items, status: "ok" };
   }
 
   cancelRecommendations(uid);
@@ -807,17 +837,31 @@ export async function getFavoriteRecommendations(
       candidatePools.set(uid, pool);
     }
 
-    const items = muted.size
+    // Spread repeated authors across batches, without discarding a small pool.
+    const authors = new Set<string>();
+    const first: RecommendedAlbum[] = [], repeats: RecommendedAlbum[] = [];
+    for (const candidate of pool.items) {
+      const author = normalizeAuthorKey(candidate.author || "");
+      (author && authors.has(author) ? repeats : first).push(candidate);
+      authors.add(author);
+    }
+    pool.items = first.concat(repeats);
+    const selected = muted.size
       ? await takeVerifiedCandidates(pool, session, muted, signal, false)
       : pool.items.splice(0, MAX_RECOMMENDATIONS);
     signal.throwIfAborted();
-    if (!items.length) return { items, status: "empty" };
+    const items = filterCandidates(selected, uid, muted, readAids(), true);
+    if (!items.length) {
+      const previous = recommendationPreview(uid);
+      if (previous) throw new Error("暂时没有新的匹配作品，已保留上次推荐");
+      return { items, status: "empty" };
+    }
     save(items);
     if (items.length === INITIAL_RECOMMENDATIONS && muted.size && pool.items.length) {
       backgroundByUid.set(uid, controller);
       void takeVerifiedCandidates(pool, session, muted, signal, true).then((additional) => {
         if (signal.aborted || !additional.length) return;
-        const merged = [...items, ...additional];
+        const merged = filterCandidates([...items, ...additional], uid, muted, readAids(), true);
         save(merged);
         options?.onUpdate?.({ items: merged, status: "ok" });
       }).catch(() => {

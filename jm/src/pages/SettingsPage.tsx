@@ -12,7 +12,7 @@ import {
   addPriorityRecommendTag,
   getRecommendTagProfileSummary,
   movePriorityRecommendTagFirst,
-  muteRecommendTag,
+  muteRecommendTags,
   removePriorityRecommendTag,
   subscribeRecommendPreferences,
   unmuteRecommendTag,
@@ -250,14 +250,22 @@ function RecommendPreferences({ uid }: { uid: string | null }) {
     if (ok) setActiveTag(null);
   };
 
-  const mute = (tag: string) => {
+  const mute = (tag: string, batch = false) => {
     if (uid === null || !summary || !normalizeAuthorKey(tag)) return false;
-    if (summary.mutedTags.some((entry) => normalizeAuthorKey(entry) === normalizeAuthorKey(tag))) {
-      showToast({ ok: true, text: "该标签已屏蔽" });
+    const existing = new Set(summary.mutedTags.map(normalizeAuthorKey));
+    const entries = batch ? tag.split(/[,，、;；\n]+/) : [tag];
+    const tags = entries.map(value => value.normalize("NFKC").trim()).filter(value => {
+      const key = normalizeAuthorKey(value);
+      if (!key || existing.has(key)) return false;
+      existing.add(key);
+      return true;
+    });
+    if (!tags.length) {
+      showToast({ ok: true, text: "没有新的屏蔽词" });
       return true;
     }
-    const ok = muteRecommendTag(uid, tag);
-    showToast({ ok, text: ok ? "已屏蔽推荐标签「" + tag.trim() + "」" : "无法保存屏蔽标签" });
+    const ok = muteRecommendTags(uid, tags);
+    showToast({ ok, text: ok ? "已添加 " + tags.length + " 个屏蔽词" : "无法保存屏蔽词" });
     return ok;
   };
 
@@ -302,6 +310,7 @@ function RecommendPreferences({ uid }: { uid: string | null }) {
             </div>
             <div className="space-y-2">
               <h3 className="text-sm font-medium text-zinc-900">已屏蔽的推荐标签</h3>
+              <p className="text-xs leading-5 text-zinc-500">匹配完整标签和作者名，两个字以上也匹配标题。多个词用逗号分隔，点击已屏蔽的词可取消。</p>
               {summary.mutedTags.length ? (
                 <div className="flex flex-wrap gap-1.5">
                   {summary.mutedTags.map((tag) => (
@@ -320,13 +329,13 @@ function RecommendPreferences({ uid }: { uid: string | null }) {
               ) : <p className="text-xs text-zinc-500">暂无屏蔽标签。</p>}
               <form className="flex gap-2" onSubmit={(event) => {
                 event.preventDefault();
-                if (mute(input)) setInput("");
+                if (mute(input, true)) setInput("");
               }}>
                 <input
                   value={input}
                   onChange={(event) => setInput(event.currentTarget.value)}
                   aria-label="手动输入推荐标签"
-                  placeholder="输入标签"
+                  placeholder="标签或作者，用逗号分隔"
                   className="h-9 min-w-0 flex-1 rounded-md border border-zinc-300 bg-surface px-3 text-sm"
                 />
                 <button type="submit" disabled={!normalizeAuthorKey(input)} className="shrink-0 rounded-pill border border-zinc-300 px-3 text-xs hover:bg-zinc-50 disabled:opacity-50">

@@ -8,7 +8,7 @@ const server = await preview({preview: {port: 42825, strictPort: true, host: "12
 let browser;
 try {
   browser = await chromium.launch({channel: "chrome", headless: true});
-  for (const mode of ["normal", "rare", "slowHistory", "slowFeed", "slowCover"]) {
+  for (const mode of ["normal", "directCategory", "slowHistory", "slowFeed", "slowCover"]) {
     const results = [];
     for (let sample = 0; sample < 3; sample++) {
       const page = await browser.newPage({viewport:{width:390, height:844}});
@@ -17,7 +17,7 @@ try {
       await page.addInitScript(({mode,filter}) => {
         const original = window.__TAURI_INTERNALS__.invoke;
         const marks = window.marks = {title:0, img:0};
-        if (mode === "rare") localStorage.setItem("jm_home_filter", filter);
+        if (mode === "directCategory") localStorage.setItem("jm_home_filter", filter);
         const obs = new MutationObserver(() => {
           if (!marks.title && document.body?.textContent?.includes("TITLE-")) {
             marks.title = Math.round(performance.now());
@@ -32,7 +32,7 @@ try {
             const p = Number(args.page);
             await new Promise(r => setTimeout(r, mode === "slowFeed" ? 800 : 150));
             return {total:100, content:Array.from({length:20},(_,i)=>({
-              id:String(p*100+i), name:"TITLE-"+p+"-"+i, author:"A", category:p>=4 ? filter : "OTHER"
+              id:String(p*100+i), name:"TITLE-"+p+"-"+i, author:"A", category:args.category === "doujin" ? filter : "OTHER"
             }))};
           }
           if ((mode === "slowCover" && cmd === "api_cover_cache") ||
