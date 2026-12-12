@@ -1,3 +1,4 @@
+import { validAlbum } from "../sources/albumGuard";
 import { mutate } from "swr";
 
 import { isAuthExpiredError } from "../auth/errors";
@@ -718,6 +719,20 @@ async function takeVerifiedCandidates(
   return accepted;
 }
 
+// SWR can show the previous recommendations while it validates an expired result.
+// Never reuse a different account's preferences, or an old block list.
+export function recommendationPreview(uid: string): RecommendationResult | undefined {
+  const cached = readJsonStorage<RecommendationCache>(RECOMMEND_PREFIX + ":" + uid);
+  if (!Array.isArray(cached?.items) || Date.now() - cached.savedAt > 7 * 86400000) return;
+  const muted = new Set(getMutedRecommendTags(uid).map(normalizeAuthorKey));
+  const prefKey = JSON.stringify([[...muted].sort(), getPriorityRecommendTags(uid)]);
+  if (cached.prefKey !== prefKey) return;
+  const valid = cached.items.filter(item=>typeof item?.title === "string" && typeof item.cover === "string" &&
+    validAlbum(item.aid,item.title,item.author,item.cover));
+  const items = filterCandidates(valid,uid,muted,readAids()).slice(0, MAX_RECOMMENDATIONS);
+  if (items.length) return {items,status:"ok"};
+}
+
 export async function getFavoriteRecommendations(
   session: Session,
   force = false,
@@ -739,6 +754,14 @@ export async function getFavoriteRecommendations(
   const priorityTags = getPriorityRecommendTags(uid);
   const prefKey = JSON.stringify([[...muted].sort(), priorityTags]);
   const cached = readJsonStorage<RecommendationCache>(key);
+  if (Array.isArray(cached?.items)) {
+    const valid = cached.items.filter(item=>typeof item?.title === "string" && typeof item.cover === "string" && validAlbum(item?.aid,item?.title,item?.author,item?.cover));
+    if (valid.length !== cached.items.length) {
+      cached.items = valid;
+      if (valid.length) writeJsonStorage(key,cached);
+      else removeStorage(key);
+    }
+  }
   const currentCache = cached?.prefKey === prefKey ||
     (!muted.size && !priorityTags.length && cached?.prefKey === undefined);
   if (!refresh && currentCache && Array.isArray(cached?.items) && Date.now() - cached.savedAt < RECOMMEND_TTL) {
@@ -758,6 +781,13 @@ export async function getFavoriteRecommendations(
     writeJsonStorage(key, { items, savedAt: Date.now(), prefKey } satisfies RecommendationCache);
   };
   const promise = (async (): Promise<RecommendationResult> => {
+    if (!refresh) {
+      await sleep(850, signal);
+      const current = loadSession();
+      if (!isAccountSession(current) || String(current.user.uid).trim() !== uid) throw new DOMException("Account changed","AbortError");
+      session = current;
+      for (const id of readAids()) excluded.add(id);
+    }
     let pool = candidatePools.get(uid);
     if (!pool || pool.prefKey !== prefKey || Date.now() - pool.savedAt >= CANDIDATE_TTL) {
       pool = { items: [], savedAt: Date.now(), prefKey };

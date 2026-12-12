@@ -6,6 +6,8 @@ import type { ChapterNavItem } from "../reading/navigation";
 import { MAX_WHEEL_MULTIPLIER, MIN_WHEEL_MULTIPLIER } from "../settings/userSettings";
 
 type ReadingPageMenuProps = {
+  controls: React.ReactNode;
+  running: boolean;
   chapterTitle: string;
   chapters: ChapterNavItem[];
   chapterId: string;
@@ -78,6 +80,7 @@ export default function ReadingPageMenu(props: ReadingPageMenuProps) {
   const [openPopover, setOpenPopover] = useState<"directory" | "display" | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
   const popoverTrigger = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => { if (props.running) setOpenPopover(null); }, [props.running]);
   const directoryId = useId();
   const displayId = useId();
   const directoryOpen = openPopover === "directory";
@@ -188,19 +191,17 @@ export default function ReadingPageMenu(props: ReadingPageMenuProps) {
             </>
           ) : null}
 
-          {!hasAndroidShell() ? (
             <button
               type="button"
-              className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-full text-zinc-700 hover:bg-zinc-100/70 sm:inline-flex"
-              aria-label="桌面阅读缩放与滚轮"
-              title="桌面阅读缩放与滚轮"
+              className={dockButton}
+              aria-label={hasAndroidShell() ? "阅读选项" : "桌面阅读缩放与滚轮"}
+              title="阅读选项"
               aria-expanded={displayOpen}
               aria-controls={displayOpen ? displayId : undefined}
               onClick={(event) => togglePopover("display", event.currentTarget)}
             >
               <SlidersHorizontal className="h-4 w-4" />
             </button>
-          ) : null}
         </nav>
 
         {directoryOpen && props.chapters.length > 1 ? (
@@ -241,8 +242,9 @@ export default function ReadingPageMenu(props: ReadingPageMenuProps) {
         {displayOpen ? (
           <div
             id={displayId}
-            className="glass absolute bottom-full right-0 mb-2 hidden w-full max-w-xs rounded-2xl p-4 shadow-xl sm:block"
+            className="glass absolute bottom-full right-0 mb-2 max-h-[70dvh] w-full max-w-xs overflow-y-auto overscroll-contain rounded-2xl p-4 shadow-xl"
           >
+            {props.controls}
             <label className="block text-sm text-zinc-700">
               当前漫画大小（局部）：{" "}
               <span className="font-medium text-zinc-900">{Math.round((props.localScale ?? 1) * 100)}%</span>
@@ -274,7 +276,7 @@ export default function ReadingPageMenu(props: ReadingPageMenuProps) {
                 跟随全局
               </button>
             </div>
-            <label className="mt-4 block text-sm text-zinc-700">
+            <div className="hidden sm:block"><label className="mt-4 block text-sm text-zinc-700">
               滚动倍率（全局）：{" "}
               <span className="font-medium text-zinc-900">{props.wheelMultiplier.toFixed(1)}x</span>
               <input
@@ -291,7 +293,7 @@ export default function ReadingPageMenu(props: ReadingPageMenuProps) {
             <div className="mt-2 flex items-center justify-between text-xs text-zinc-500">
               <span>{MIN_WHEEL_MULTIPLIER.toFixed(1)}x</span>
               <span>{MAX_WHEEL_MULTIPLIER.toFixed(1)}x</span>
-            </div>
+            </div></div>
           </div>
         ) : null}
       </div>

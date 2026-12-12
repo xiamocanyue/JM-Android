@@ -1,3 +1,4 @@
+import { readerUid } from "../reading/account";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import useSWR from "swr";
 
@@ -29,7 +30,7 @@ let historySnapshot: {
 async function loadNativeProgress(): Promise<NativeProgress> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    const items = await invoke<NativeProgress>("api_read_progress_list");
+    const items = await invoke<NativeProgress>("api_read_progress_list", { uid: readerUid() });
     return Array.isArray(items) ? items : [];
   } catch {
     // The browser copy is enough when the native store is unavailable.
@@ -74,7 +75,7 @@ function HistoryFeed(props: HistoryPageProps & { sessionUid: string }) {
     loadNativeProgress,
     {
       fallbackData: position?.nativeProgress,
-      revalidateOnMount: position?.nativeProgress === undefined,
+      revalidateOnMount: true,
       revalidateOnFocus: false,
       revalidateOnReconnect: false,
     },

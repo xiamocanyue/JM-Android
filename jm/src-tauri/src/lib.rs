@@ -18,6 +18,7 @@ use tauri::Manager;
 
 mod paths;
 mod pdf;
+mod route_health;
 mod scramble;
 
 use paths::{normalize_image_url, picture_name_of, picture_page_key, sanitize_path_component};
@@ -37,6 +38,7 @@ static JM_API_BASE_INDEX: AtomicUsize = AtomicUsize::new(0);
 static LAST_AUTO_DOMAIN_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
 static READ_PROGRESS_DB: OnceLock<Result<sled::Db, String>> = OnceLock::new();
 static READ_PROGRESS_BACKUP_LOCK: Mutex<()> = Mutex::new(());
+static OFFLINE_META_LOCK: Mutex<()> = Mutex::new(());
 static READ_CACHE_CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 static READ_CACHE_STATS_LOCK: Mutex<()> = Mutex::new(());
 static READ_CACHE_WRITES_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
@@ -143,6 +145,7 @@ impl Default for AppConfig {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicAppConfig {
+    api_base_selected: Option<String>,
     socks_proxy: Option<String>,
 }
 
@@ -236,6 +239,8 @@ struct ReadOfflineChapterMeta {
 #[serde(rename_all = "camelCase")]
 struct ReadProgressEntry {
     aid: String,
+    #[serde(default)]
+    author: Option<String>,
     updated_at: i64,
     #[serde(default)]
     title: Option<String>,
@@ -681,10 +686,19 @@ fn read_progress_db() -> Result<sled::Db, String> {
     }
 }
 
-fn read_progress_tree() -> Result<sled::Tree, String> {
-    read_progress_db()?
-        .open_tree("read_progress")
-        .map_err(|e| format!("open read progress tree failed: {e}"))
+static PROGRESS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_progress_tree(uid: &str) -> Result<sled::Tree, String> {
+    let db = read_progress_db()?;
+    let owner = db.open_tree("reader_owner").map_err(|e| e.to_string())?;
+    let first = owner.update_and_fetch(b"legacy", |old| Some(old.unwrap_or(uid.as_bytes()).to_vec()))
+        .map_err(|e| e.to_string())?;
+    let name = if first.as_deref() == Some(uid.as_bytes()) {
+        "read_progress".to_string()
+    } else {
+        format!("progress:{uid}")
+    };
+    db.open_tree(name).map_err(|e| e.to_string())
 }
 
 #[allow(dead_code)]
@@ -720,6 +734,7 @@ fn read_comic_extra_tree() -> Result<sled::Tree, String> {
         .map_err(|e| format!("open comic extra tree failed: {e}"))
 }
 
+#[cfg(test)]
 fn export_read_progress_zip(
     path: &std::path::Path,
     data_dir: &std::path::Path,
@@ -754,6 +769,7 @@ fn export_read_progress_zip(
     write_read_progress_zip(path, has_progress_db.then_some(db_dir.as_path()), extra_json)
 }
 
+#[cfg(test)]
 fn copy_read_progress_db(source: &sled::Db, path: &std::path::Path) -> Result<(), String> {
     let snapshot = sled::open(path).map_err(|e| format!("open export database failed: {e}"))?;
     for name in source.tree_names() {
@@ -821,6 +837,7 @@ fn write_read_progress_zip(
     Ok(())
 }
 
+#[cfg(test)]
 fn import_read_progress_zip(
     path: &std::path::Path,
     data_dir: &std::path::Path,
@@ -868,10 +885,13 @@ fn extract_read_progress_zip(
     use std::path::Path;
 
     let mut extra_json = None;
+    let mut budget = 256u64 * 1024 * 1024;
+    if archive.len() > 4096 { return Err("备份文件过多".into()); }
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
             .map_err(|e| format!("zip entry failed: {e}"))?;
+        budget = budget.checked_sub(file.size()).ok_or("备份解压后过大")?;
         // ZIP paths can come from Windows even if this build runs on Android.
         let name = file.name().replace('\\', "/");
         let name = name.trim_start_matches("./");
@@ -888,6 +908,7 @@ fn extract_read_progress_zip(
         let rel = Path::new(name);
         if rel == Path::new(READ_PROGRESS_PREFS_FILE) {
             if !is_dir {
+                if file.size() > 32 * 1024 * 1024 { return Err("备份数据过大".into()); }
                 let mut json = String::new();
                 file.read_to_string(&mut json)
                     .map_err(|e| format!("read user prefs failed: {e}"))?;
@@ -955,12 +976,7 @@ fn current_socks_proxy() -> Option<String> {
 }
 
 #[allow(dead_code)]
-fn stored_session_cookies() -> HashMap<String, String> {
-    config_state()
-        .lock()
-        .map(|c| c.session_cookies.clone())
-        .unwrap_or_default()
-}
+
 
 fn http_client() -> Result<reqwest::Client, String> {
     let mut cache = HTTP_CLIENT_CACHE
@@ -1070,7 +1086,10 @@ fn pick_update_asset(assets: &[UpdateAssetInfo], os: &str) -> Option<UpdateAsset
     match normalized_os.as_str() {
         "windows" => find_by_name("jm-windows.zip"),
         "macos" => find_by_name("jm-macos.dmg"),
-        "android" => find_by_name("jm.apk"),
+        "android" => assets.iter().find(|a| {
+            let name = a.name.to_ascii_lowercase();
+            name.starts_with("jm-android-v") && name.ends_with("-arm64.apk") && cfg!(target_arch = "aarch64")
+        }).cloned().or_else(|| find_by_name("jm.apk")),
         "linux" => find_by_name("jm-linux.AppImage").or_else(|| find_by_name("jm-linux.deb")),
         _ => None,
     }
@@ -1140,7 +1159,7 @@ fn scan_dir_bytes(path: &std::path::Path) -> (u64, u64, i64) {
                 if meta.is_dir() {
                     stack.push(p);
                 } else if meta.is_file() {
-                    files += 1;
+                    if matches!(p.extension().and_then(|x| x.to_str()), Some("jpg" | "png" | "webp" | "gif")) && meta.len() > 0 { files += 1; }
                     bytes += meta.len();
                     if let Ok(modified) = meta.modified() {
                         if let Ok(ms) = modified.duration_since(std::time::UNIX_EPOCH) {
@@ -1316,11 +1335,6 @@ fn save_read_offline_meta<R: tauri::Runtime>(
     let bytes =
         serde_json::to_vec(meta).map_err(|e| format!("encode offline cache meta failed: {e}"))?;
     std::fs::write(&tmp, bytes).map_err(|e| format!("write offline cache meta failed: {e}"))?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("replace offline cache meta failed: {e}")),
-    }
     std::fs::rename(&tmp, &path).map_err(|e| format!("commit offline cache meta failed: {e}"))?;
     Ok(())
 }
@@ -1481,6 +1495,7 @@ async fn api_config_get() -> Result<PublicAppConfig, String> {
         .map_err(|_| "config lock poisoned".to_string())?
         .clone();
     Ok(PublicAppConfig {
+        api_base_selected: cfg.api_base_selected,
         socks_proxy: cfg.socks_proxy,
     })
 }
@@ -1543,6 +1558,7 @@ async fn api_config_set_socks_proxy(proxy: Option<String>) -> Result<(), String>
             .map_err(|_| "config lock poisoned".to_string())?;
         cfg.socks_proxy = proxy;
         save_config_to_disk(&cfg)?;
+        route_health::reset();
     }
     reset_http_client();
     Ok(())
@@ -1565,10 +1581,10 @@ async fn app_update_check(app: tauri::AppHandle) -> Result<UpdateCheckInfo, Stri
     let is_release = current_tag
         .as_deref()
         .map(|t| t.starts_with("jm-"))
-        .unwrap_or(false);
+        .unwrap_or_else(|| !current_version.contains(['+', '-']));
     let client = http_client()?;
     let resp = client
-        .get("https://api.github.com/repos/alexsunxl/jm-tauri/releases/latest")
+        .get("https://api.github.com/repos/xiamocanyue/JM-Android/releases/latest")
         .header(reqwest::header::USER_AGENT, "jm-tauri")
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
@@ -1613,7 +1629,7 @@ async fn app_update_check(app: tauri::AppHandle) -> Result<UpdateCheckInfo, Stri
     let mut has_update = false;
     let mut compare_mode = None;
     if let Some(latest) = latest_tag.as_deref() {
-        if is_release {
+        if is_release && current_tag.is_some() {
             has_update = current_tag.as_deref().map(|t| t != latest).unwrap_or(true);
             compare_mode = Some("tag".to_string());
         } else if let (Some(cur), Some(lat)) = (
@@ -1623,7 +1639,7 @@ async fn app_update_check(app: tauri::AppHandle) -> Result<UpdateCheckInfo, Stri
             has_update = lat > cur;
             compare_mode = Some("version".to_string());
         } else {
-            has_update = true;
+            has_update = false;
             compare_mode = Some("unknown".to_string());
         }
     }
@@ -1651,7 +1667,7 @@ async fn app_update_download(
     if trimmed.is_empty() {
         return Err("download url is empty".to_string());
     }
-    if !trimmed.starts_with("https://github.com/alexsunxl/jm-tauri/releases/download/") {
+    if !trimmed.starts_with("https://github.com/xiamocanyue/JM-Android/releases/download/") {
         return Err("unsupported download url".to_string());
     }
     let download_url = trimmed.to_string();
@@ -1757,9 +1773,15 @@ async fn app_update_download(
 }
 
 #[tauri::command]
-async fn api_read_progress_upsert(entry: ReadProgressEntry) -> Result<(), String> {
-    let tree = read_progress_tree()?;
+async fn api_read_progress_upsert(uid: String, entry: ReadProgressEntry) -> Result<(), String> {
+    let _guard = PROGRESS_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    let tree = read_progress_tree(&uid)?;
     let key = entry.aid.as_bytes();
+    if let Some(bytes) = tree.get(key).map_err(|e| e.to_string())? {
+        if let Ok(old) = serde_json::from_slice::<ReadProgressEntry>(&bytes) {
+            if old.updated_at > entry.updated_at { return Ok(()); }
+        }
+    }
     let val =
         serde_json::to_vec(&entry).map_err(|e| format!("encode read progress failed: {e}"))?;
     tree.insert(key, val)
@@ -1769,8 +1791,9 @@ async fn api_read_progress_upsert(entry: ReadProgressEntry) -> Result<(), String
 }
 
 #[tauri::command]
-async fn api_read_progress_clear(aid: String) -> Result<(), String> {
-    let tree = read_progress_tree()?;
+async fn api_read_progress_clear(uid: String, aid: String) -> Result<(), String> {
+    let _guard = PROGRESS_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    let tree = read_progress_tree(&uid)?;
     tree.remove(aid.as_bytes())
         .map_err(|e| format!("delete read progress failed: {e}"))?;
     let _ = tree.flush();
@@ -1778,8 +1801,9 @@ async fn api_read_progress_clear(aid: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn api_read_progress_list() -> Result<Vec<ReadProgressEntry>, String> {
-    let tree = read_progress_tree()?;
+async fn api_read_progress_list(uid: String) -> Result<Vec<ReadProgressEntry>, String> {
+    let _guard = PROGRESS_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    let tree = read_progress_tree(&uid)?;
     let mut out = Vec::new();
     for item in tree.iter() {
         let (_, val) = item.map_err(|e| format!("sled iter failed: {e}"))?;
@@ -1792,54 +1816,104 @@ async fn api_read_progress_list() -> Result<Vec<ReadProgressEntry>, String> {
 }
 
 #[tauri::command]
-async fn api_read_progress_export(
-    path: Option<String>,
-    extra_json: Option<String>,
-) -> Result<ExportResult, String> {
-    let data_dir = resolve_data_dir()?;
-    let export_path = if let Some(p) = path {
-        let trimmed = p.trim();
-        if trimmed.is_empty() {
-            data_dir.join(format!(
-                "read-progress-export-{}.zip",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0)
-            ))
-        } else {
-            std::path::PathBuf::from(trimmed)
-        }
-    } else {
-        data_dir.join(format!(
-            "read-progress-export-{}.zip",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        ))
-    };
-    if let Some(parent) = export_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+async fn api_read_progress_replace(uid: String, entries: Vec<ReadProgressEntry>) -> Result<(), String> {
+    let _guard = PROGRESS_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    let tree = read_progress_tree(&uid)?;
+    let mut batch = sled::Batch::default();
+    for item in tree.iter().keys() {
+        batch.remove(item.map_err(|e| e.to_string())?);
     }
-    let _backup_guard = READ_PROGRESS_BACKUP_LOCK
-        .lock()
-        .map_err(|e| format!("lock read progress backup failed: {e}"))?;
-    let db = READ_PROGRESS_DB.get().and_then(|db| db.as_ref().ok());
-    export_read_progress_zip(&export_path, &data_dir, db, extra_json.as_deref())?;
-    Ok(ExportResult {
-        path: export_path.to_string_lossy().to_string(),
-    })
+    for entry in entries {
+        batch.insert(entry.aid.as_bytes(), serde_json::to_vec(&entry).map_err(|e| e.to_string())?);
+    }
+    tree.apply_batch(batch).map_err(|e| e.to_string())?;
+    tree.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// Use only cached images. A missing or invalid cover must never prevent a backup.
+fn backup_thumbnail(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > 6 * 1024 * 1024 { return None; }
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    if width.saturating_mul(height) > 8_000_000 { return None; }
+    let cover = image::load_from_memory(&bytes).ok()?.thumbnail(84, 112).to_rgb8();
+    let mut thumb = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut thumb, 70)
+        .encode_image(&cover).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(thumb))
+}
+
+fn append_cached_thumbnails(extra_json: String, dir: &std::path::Path) -> Result<String, String> {
+    let mut data: serde_json::Value = serde_json::from_str(&extra_json).map_err(|e| e.to_string())?;
+    let Some(rows) = data["progress"].as_array() else { return Ok(extra_json) };
+    let mut thumbs = data["thumbnails"].as_object().cloned().unwrap_or_default();
+    let mut budget = (32 * 1024 * 1024usize).saturating_sub(extra_json.len()).min(6 * 1024 * 1024);
+    for row in rows.iter().take(1500) {
+        if budget < 16384 { break; }
+        let (Some(aid), Some(url)) = (row["aid"].as_str(), row["coverUrl"].as_str()) else { continue };
+        if thumbs.contains_key(aid) { continue; }
+        let path = dir.join(format!("{}.jpg", md5_hex(url)));
+        if let Some(thumb) = backup_thumbnail(&path) {
+            budget = budget.saturating_sub(thumb.len() + aid.len() + 16);
+            thumbs.insert(aid.to_string(), serde_json::Value::String(thumb));
+        }
+    }
+    if thumbs.is_empty() { return Ok(extra_json) }
+    data["thumbnails"] = serde_json::Value::Object(thumbs);
+    serde_json::to_string(&data).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn api_read_progress_import(path: String) -> Result<ImportResult, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("导入路径不能为空".to_string());
-    }
-    let p = std::path::PathBuf::from(trimmed);
-    import_read_progress_zip(&p, &resolve_data_dir()?)
+async fn api_read_progress_export(app: tauri::AppHandle, extra_json: String) -> Result<ExportResult, String> {
+    let extra_json = match resolve_read_cache_dir(&app) {
+        Ok(base) => append_cached_thumbnails(extra_json, &base.join(COVER_CACHE_SUBDIR))?,
+        Err(_) => extra_json,
+    };
+    let data = resolve_data_dir()?;
+    let _guard = READ_PROGRESS_BACKUP_LOCK.lock().map_err(|e| e.to_string())?;
+    let path = data.join(format!("read-progress-export-{}.zip", now_unix_ms()));
+    if extra_json.len() > 32 * 1024 * 1024 { return Err("备份数据过大".into()); }
+    // Portable account-scoped snapshot. Do not include other users' sled trees.
+    write_read_progress_zip(&path, None, Some(&extra_json))?;
+    let result = preview_archive(&path, &data)?;
+    if result.extra_json.as_deref() != Some(extra_json.as_str()) { return Err("备份校验失败".into()); }
+    Ok(ExportResult { path: path.to_string_lossy().into_owned() })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct ArchivePreview {
+    extra_json: Option<String>,
+    legacy_progress: Option<Vec<ReadProgressEntry>>,
+}
+
+fn preview_archive(path: &std::path::Path, data: &std::path::Path) -> Result<ArchivePreview, String> {
+    let archive = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let dir = data.join("read-progress.preview");
+    if dir.exists() { std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?; }
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let _cleanup = ExportGuard(Some(dir.clone()));
+    let result = extract_read_progress_zip(archive, &dir)?;
+    let legacy_progress = if result.has_progress_db {
+        let db = sled::open(&dir).map_err(|e| e.to_string())?;
+        if !db.tree_names().iter().any(|n| n.as_ref() == b"read_progress") { return Err("未找到旧版阅读进度表".into()); }
+        let tree = db.open_tree("read_progress").map_err(|e| e.to_string())?;
+        let mut rows = Vec::new();
+        for item in tree.iter().values() {
+            let bytes = item.map_err(|e| e.to_string())?;
+            rows.push(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+        }
+        Some(rows)
+    } else { None };
+    Ok(ArchivePreview { extra_json: result.extra_json, legacy_progress })
+}
+
+#[tauri::command]
+async fn api_read_progress_import(path: String) -> Result<ArchivePreview, String> {
+    let _guard = READ_PROGRESS_BACKUP_LOCK.lock().map_err(|e| e.to_string())?;
+    preview_archive(std::path::Path::new(path.trim()), &resolve_data_dir()?)
 }
 
 #[tauri::command]
@@ -2217,18 +2291,13 @@ fn update_api_domain_cache(list: Vec<String>) -> Result<(), String> {
 }
 
 fn api_base_candidates() -> Vec<String> {
-    let Ok(bases) = api_bases_state().lock() else {
-        return Vec::new();
-    };
-    if bases.is_empty() {
-        return Vec::new();
-    }
+    let mut bases = get_api_bases();
+    if bases.is_empty() { return bases; }
     let start = JM_API_BASE_INDEX.load(Ordering::Relaxed) % bases.len();
-    bases[start..]
-        .iter()
-        .chain(&bases[..start])
-        .cloned()
-        .collect()
+    bases.rotate_left(start);
+    let selected = config_state().lock().ok().and_then(|cfg| cfg.api_base_selected.clone());
+    route_health::sort(&mut bases, selected.as_deref());
+    bases
 }
 
 fn remember_api_base(base: &str) {
@@ -2241,16 +2310,7 @@ fn remember_api_base(base: &str) {
 }
 
 fn current_api_base() -> Option<String> {
-    let base = {
-        let bases = api_bases_state().lock().ok()?;
-        bases
-            .get(JM_API_BASE_INDEX.load(Ordering::Relaxed))
-            .cloned()
-    };
-    if let Some(b) = &base {
-        logl!("[tauri][api] current api base: {}", b);
-    }
-    base
+    api_base_candidates().into_iter().next()
 }
 
 fn should_retry_status(status: reqwest::StatusCode) -> bool {
@@ -2291,6 +2351,14 @@ fn api_api_base_list() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 fn api_api_base_select(base: String) -> Result<String, String> {
+    if base.is_empty() {
+        {
+            let mut cfg = config_state().lock().map_err(|_| "config lock poisoned".to_string())?;
+            cfg.api_base_selected = None;
+            save_config_to_disk(&cfg)?;
+        }
+        return api_api_base_current();
+    }
     let normalized =
         normalize_api_base_root(&base).ok_or_else(|| "invalid api base".to_string())?;
     {
@@ -2354,6 +2422,7 @@ async fn api_api_base_latency() -> Result<Vec<ApiBaseLatency>, String> {
             Ok(Err(_)) => {}
             Err(_) => {}
         }
+        route_health::record(&base, started, ok);
         out.push(ApiBaseLatency {
             base,
             ms: started.elapsed().as_millis() as i64,
@@ -2584,6 +2653,47 @@ mod tests {
     }
 
     const TEST_USER_PREFS: &str = r#"{"followedAuthors":["作者"],"blockedTags":["标签"]}"#;
+
+    #[test]
+    fn portable_backup_preview_is_read_only_and_removes_staging() {
+        let root = TestCacheDir::new("portable-preview");
+        let archive = root.0.join("test.zip");
+        let snapshot = r#"{"version":2,"uid":"10001","progress":[]}"#;
+        write_read_progress_zip(&archive, None, Some(snapshot)).unwrap();
+        let preview = preview_archive(&archive, &root.0).unwrap();
+        assert_eq!(preview.extra_json.as_deref(), Some(snapshot));
+        assert!(preview.legacy_progress.is_none());
+        assert!(!root.0.join("read-progress.preview").exists());
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn backup_embeds_only_existing_cached_covers() {
+        let root = TestCacheDir::new("thumbnail");
+        let url = "https://example.invalid/123_3x4.jpg";
+        let path = root.0.join(format!("{}.jpg",md5_hex(url)));
+        image::RgbImage::new(240,320).save(&path).unwrap();
+        let input = serde_json::json!({"progress":[{"aid":"123","coverUrl":url},{"aid":"456","coverUrl":"missing"}]});
+        let result = append_cached_thumbnails(input.to_string(), &root.0).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["progress"],input["progress"]);
+        assert!(parsed["thumbnails"]["456"].is_null());
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(parsed["thumbnails"]["123"].as_str().unwrap()).unwrap();
+        assert_eq!(image::load_from_memory(&jpeg).unwrap().width(),84);
+    }
+
+    #[test]
+    fn cached_images_reject_truncated_files() {
+        let root = TestCacheDir::new("truncated");
+        for extension in ["jpg", "png", "gif", "webp"] {
+            let file = root.0.join(format!("image.{extension}"));
+            image::RgbImage::new(16, 16).save(&file).unwrap();
+            let size = std::fs::metadata(&file).unwrap().len();
+            assert_eq!(cached_image_size(&file), size);
+            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(size - 2).unwrap();
+            assert_eq!(cached_image_size(&file), 0, "{extension}");
+        }
+    }
 
     #[test]
     fn read_progress_zip_round_trip_restores_sled_and_user_prefs() {
@@ -3082,18 +3192,24 @@ async fn request_api<T>(
         std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
     let mut last_err = None;
     let mut empty_fallback = None;
+    // A write may have committed even when its response never reached us.
+    let mutation = operation.starts_with("POST ");
+    let mut sent = false;
 
     for pass in 0..2 {
         let mut client = http_client()?;
         let candidates = api_base_candidates();
 
         for (pos, base) in candidates.iter().enumerate() {
+            if mutation && sent { break; }
+            sent = true;
             let has_next = pos + 1 < candidates.len();
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|e| format!("system time error: {e}"))?
                 .as_secs() as i64;
             let token = md5_hex(&format!("{ts}{token_secret}"));
+            let started = Instant::now();
             let resp = match build_request(&client, base)
                 .header("tokenparam", format!("{ts},{JM_HEADER_VER}"))
                 .header("token", token)
@@ -3105,6 +3221,7 @@ async fn request_api<T>(
             {
                 Ok(resp) => resp,
                 Err(e) => {
+                    route_health::record(base, started, false);
                     reset_http_client();
                     let msg = format!("request failed: {}", format_reqwest_error(&e));
                     if !should_retry_error(&e) {
@@ -3122,6 +3239,7 @@ async fn request_api<T>(
 
             let status = resp.status();
             if !status.is_success() && should_retry_status(status) {
+                route_health::record(base, started, false);
                 last_err = Some(format!(
                     "HTTP {}（服务暂时不可用，请稍后重试）",
                     status.as_u16()
@@ -3138,6 +3256,7 @@ async fn request_api<T>(
             let body_bytes = match resp.bytes().await {
                 Ok(bytes) => bytes,
                 Err(e) => {
+                    route_health::record(base, started, false);
                     reset_http_client();
                     let msg = format!("failed reading response body: {}", format_reqwest_error(&e));
                     logl!("[tauri][api] {operation} base={base} err={msg}");
@@ -3173,6 +3292,7 @@ async fn request_api<T>(
                 .take(300)
                 .collect::<String>();
             if should_retry_body(&preview) {
+                route_health::record(base, started, false);
                 let msg = "body indicates invalid domain";
                 logl!("[tauri][api] {operation} base={base} status={status} err={msg}");
                 last_err = Some(msg.to_string());
@@ -3182,6 +3302,7 @@ async fn request_api<T>(
             let env = match parsed {
                 Ok(env) => env,
                 Err(e) => {
+                    route_health::record(base, started, false);
                     let msg = if !status.is_success() {
                         format!("HTTP {}（接口响应异常）", status.as_u16())
                     } else {
@@ -3194,6 +3315,7 @@ async fn request_api<T>(
             };
 
             let (response, accepted) = handle_response(base, env, ts)?;
+            if accepted { route_health::record(base, started, true); }
             if !accepted {
                 empty_fallback.get_or_insert(response);
                 logl!("[tauri][api] {operation} base={base} returned an empty chapter");
@@ -3206,12 +3328,13 @@ async fn request_api<T>(
             return Ok(response);
         }
 
-        if pass != 0 || !maybe_refresh_domains_after_all_failed().await {
+        if mutation || pass != 0 || !maybe_refresh_domains_after_all_failed().await {
             break;
         }
     }
 
     if let Some(err) = last_err {
+        if mutation { return Err(format!("提交结果未知，请刷新核对后再操作（{err}）")); }
         return Err(err);
     }
     empty_fallback.ok_or_else(|| "request failed".to_string())
@@ -3293,7 +3416,7 @@ async fn api_post_encrypted(
     form: &[(&str, &str)],
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    request_api_json(path, &cookies, |client, base| {
+    request_api_json(&format!("POST {path}"), &cookies, |client, base| {
         let url = format!(
             "{}/{}",
             base.trim_end_matches('/'),
@@ -3355,12 +3478,7 @@ async fn login(username: String, password: String) -> Result<LoginResult, String
         serde_json::from_value(payload).map_err(|e| format!("parse user data failed: {e}"))?;
 
     remember_api_base(&base);
-    if let Ok(mut cfg) = config_state().lock() {
-        cfg.session_cookies = cookies.clone();
-        if let Err(e) = save_config_to_disk(&cfg) {
-            logl!("[tauri][login] save cookies failed: {e}");
-        }
-    }
+
     Ok(LoginResult { user, cookies })
 }
 
@@ -3487,6 +3605,7 @@ fn api_read_offline_cache_upsert_album(
     aid: String,
     album: serde_json::Value,
 ) -> Result<(), String> {
+    let _guard = OFFLINE_META_LOCK.lock().map_err(|e| e.to_string())?;
     let mut meta = load_read_offline_meta(&app, &aid)?.unwrap_or_else(|| ReadOfflineCacheMeta {
         aid: aid.trim().to_string(),
         ..ReadOfflineCacheMeta::default()
@@ -3510,6 +3629,7 @@ fn api_read_offline_cache_upsert_chapter(
     if chapter_id.is_empty() {
         return Err("chapter id is empty".to_string());
     }
+    let _guard = OFFLINE_META_LOCK.lock().map_err(|e| e.to_string())?;
     let mut meta = load_read_offline_meta(&app, &aid)?.unwrap_or_else(|| ReadOfflineCacheMeta {
         aid: aid.trim().to_string(),
         ..ReadOfflineCacheMeta::default()
@@ -3902,7 +4022,7 @@ async fn api_cover_cache(url: String, app: tauri::AppHandle) -> Result<String, S
     let file_name = format!("{hash}.{ext}");
     let out_path = cover_dir.join(file_name);
 
-    if out_path.exists() {
+    if cached_image_size(&out_path) > 0 {
         return Ok(out_path.to_string_lossy().to_string());
     }
 
@@ -3910,10 +4030,11 @@ async fn api_cover_cache(url: String, app: tauri::AppHandle) -> Result<String, S
         .acquire()
         .await
         .map_err(|_| "cover cache queue closed".to_string())?;
-    if out_path.exists() {
+    if cached_image_size(&out_path) > 0 {
         return Ok(out_path.to_string_lossy().to_string());
     }
 
+    if out_path.is_file() { let _ = std::fs::remove_file(&out_path); }
     std::fs::create_dir_all(&cover_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let mut last_err = None::<String>;
     for attempt in 0..2 {
@@ -4455,6 +4576,37 @@ async fn api_image_descramble(url: String, num: i64) -> Result<ImagePayload, Str
     Ok(ImagePayload { mime, data_b64 })
 }
 
+fn cached_image_size(path: &std::path::Path) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return 0 };
+    let Ok(meta) = file.metadata() else { return 0 };
+    let mut header = [0; 16];
+    let mut end = [0; 8];
+    if file.read_exact(&mut header).is_err() || file.seek(SeekFrom::End(-8)).is_err() ||
+        file.read_exact(&mut end).is_err() { return 0; }
+    let valid = match image::guess_format(&header) {
+        Ok(ImageFormat::Jpeg) => end.ends_with(&[0xff,0xd9]),
+        Ok(ImageFormat::Png) => end.starts_with(b"IEND"),
+        Ok(ImageFormat::Gif) => end.ends_with(&[0x3b]),
+        Ok(ImageFormat::WebP) => u32::from_le_bytes(header[4..8].try_into().unwrap()) as u64 + 8 <= meta.len(),
+        _ => false,
+    };
+    if valid { meta.len() } else { 0 }
+}
+
+#[derive(Deserialize)]
+struct CachePage { url: String, num: i64 }
+
+#[tauri::command]
+async fn api_read_cache_verify(app: tauri::AppHandle, aid: String, pages: Vec<CachePage>) -> Result<Vec<u64>, String> {
+    let dir = resolve_read_cache_dir(&app)?.join("read").join(sanitize_path_component(&aid));
+    Ok(pages.iter().map(|page| {
+        let key = md5_hex(&format!("{}|{}", page.url, page.num.max(1)));
+        ["jpg","png","webp","gif"].iter().map(|ext| cached_image_size(&dir.join(format!("{key}.{ext}"))))
+            .find(|size| *size > 0).unwrap_or(0)
+    }).collect())
+}
+
 #[tauri::command]
 async fn api_image_descramble_file(
     app: tauri::AppHandle,
@@ -4491,7 +4643,7 @@ async fn api_image_descramble_file(
     let key = md5_hex(&format!("{url}|{num}"));
     for ext in ["jpg", "png", "webp", "gif"] {
         let cached = out_dir.join(format!("{key}.{ext}"));
-        if cached.exists() {
+        if cached_image_size(&cached) > 0 {
             logd!(
                 "[tauri][imgfile] hit num={} out={:?} read_key={:?} cost_ms={}",
                 num,
@@ -4556,9 +4708,11 @@ async fn api_image_descramble_file(
     };
 
     let out_path = out_dir.join(format!("{key}.{ext}"));
-    if !out_path.exists() {
+    if cached_image_size(&out_path) == 0 {
         std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-        std::fs::write(&out_path, &out).map_err(|e| format!("write file failed: {e}"))?;
+        if image::guess_format(&out).is_err() { return Err("图片格式无效".into()); }
+        write_cached_cover(&out_path, &out)?;
+        if cached_image_size(&out_path) == 0 { return Err("图片不完整".into()); }
         schedule_read_cache_trim(app, read_dir, aid);
     }
 
@@ -4773,15 +4927,22 @@ fn image_extension(format: ImageFormat) -> &'static str {
 /// Directory used when the caller has no writable destination of its own: a SAF
 /// tree can only be written through Android's document API, so the frontend
 /// stages the export here and copies it across afterwards.
-fn resolve_export_staging_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    let base = resolve_read_cache_dir(app)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let dir = base.join("export-staging").join(format!("{stamp}"));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    Ok(dir)
+struct ExportGuard(Option<std::path::PathBuf>);
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() { let _ = std::fs::remove_dir_all(path); }
+    }
+}
+
+fn export_stage(app: &tauri::AppHandle, key: &str) -> Result<std::path::PathBuf, String> {
+    Ok(resolve_read_cache_dir(app)?.join("export-staging").join(md5_hex(key)))
+}
+
+#[tauri::command]
+async fn api_export_release(app: tauri::AppHandle, export_key: String) -> Result<(), String> {
+    let path = export_stage(&app, &export_key)?;
+    if path.is_dir() { std::fs::remove_dir_all(path).map_err(|e| e.to_string())?; }
+    Ok(())
 }
 
 /// Where exports go when the user has not picked a directory: a `JM` folder in
@@ -4804,6 +4965,7 @@ async fn api_export_default_dir(app: tauri::AppHandle) -> Result<String, String>
 #[allow(clippy::too_many_arguments)]
 async fn api_export_album(
     app: tauri::AppHandle,
+    aid: String,
     album_name: String,
     chapters: Vec<ExportChapterIn>,
     cookies: HashMap<String, String>,
@@ -4826,22 +4988,26 @@ async fn api_export_album(
     let cancelled = || token.is_cancelled();
 
     let root = if dest.trim().is_empty() {
-        resolve_export_staging_dir(&app)?
+        export_stage(&app, &export_key)?
     } else {
         let p = std::path::PathBuf::from(dest.trim());
         std::fs::create_dir_all(&p)
             .map_err(|e| export_failure("创建导出目录", format!("{}：{e}", p.display())))?;
-        // Fail early and precisely when the destination is not writable (e.g. a
-        // folder the app lost access to) instead of partway through.
-        let probe = p.join(".jm-export-write-test");
-        std::fs::write(&probe, b"ok")
-            .map_err(|e| export_failure("写入导出目录", format!("{}：{e}", p.display())))?;
-        let _ = std::fs::remove_file(&probe);
         p
     };
-    let album_dir = root.join(sanitize_path_component(&album_name));
-    std::fs::create_dir_all(&album_dir)
-        .map_err(|e| export_failure("创建漫画目录", format!("{}：{e}", album_dir.display())))?;
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut guard = ExportGuard(dest.trim().is_empty().then(|| root.clone()));
+    let base_name = format!("{}-JM{}", sanitize_path_component(&album_name), sanitize_path_component(&aid));
+    let mut suffix = 0usize;
+    let album_dir = loop {
+        let path = root.join(if suffix == 0 { base_name.clone() } else { format!("{base_name} ({suffix})") });
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => suffix += 1,
+            Err(e) => return Err(export_failure("创建漫画目录", e.to_string())),
+        }
+    };
+    if guard.0.is_none() { guard.0 = Some(album_dir.clone()); }
 
     let chapter_total = chapters.len();
     let mut progress = ExportProgressEvent {
@@ -5140,6 +5306,7 @@ async fn api_export_album(
         skipped
     );
 
+    guard.0 = None;
     Ok(ExportAlbumResult {
         dir: album_dir.to_string_lossy().to_string(),
         images: written_images,
@@ -5170,6 +5337,10 @@ pub fn run() {
                     );
                     std::env::set_var("JM_DATA_DIR", base.join("data").to_string_lossy().as_ref());
                 }
+            }
+            if let Ok(base) = resolve_read_cache_dir(app.handle()) {
+                // No export can be running before the webview has started.
+                let _ = std::fs::remove_dir_all(base.join("export-staging"));
             }
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
@@ -5208,6 +5379,7 @@ pub fn run() {
             api_read_progress_upsert,
             api_read_progress_clear,
             api_read_progress_list,
+            api_read_progress_replace,
             api_read_progress_export,
             api_read_progress_import,
             api_proxy_check,
@@ -5249,9 +5421,11 @@ pub fn run() {
             api_segmentation_nums,
             api_image_descramble,
             api_image_descramble_file,
+            api_read_cache_verify,
             api_read_cancel,
             api_export_default_dir,
             api_export_album,
+            api_export_release,
             api_favorites,
             api_favorite_toggle,
             api_favorite_folder_add,

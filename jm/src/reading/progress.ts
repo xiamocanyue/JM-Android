@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { accountKey, readerUid, selectReader } from "./account";
 import { readJsonStorage, writeJsonStorage } from "../utils/storage";
 
 export type ReadProgress = {
@@ -5,6 +7,7 @@ export type ReadProgress = {
   source: "jm";
   updatedAt: number;
   title?: string;
+  author?: string;
   coverUrl?: string;
   chapterId?: string;
   chapterSort?: string;
@@ -19,13 +22,13 @@ function makeKey(source: ReadProgress["source"], aid: string): string {
 }
 
 function loadAll(): Record<string, ReadProgress> {
-  const parsed = readJsonStorage<unknown>(KEY);
+  const parsed = readJsonStorage<unknown>(accountKey(KEY));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
   return parsed as Record<string, ReadProgress>;
 }
 
 function saveAll(all: Record<string, ReadProgress>): boolean {
-  return writeJsonStorage(KEY, all);
+  return writeJsonStorage(accountKey(KEY), all);
 }
 
 export function getReadProgress(source: ReadProgress["source"], aid: string): ReadProgress | null {
@@ -61,7 +64,7 @@ export function coalesceReadProgress(
   for (const key of removedAids) delete all[key];
   all[canonicalKey] = normalized;
   saveAll(all);
-  return { progress: normalized, removedAids };
+  return { progress: normalized, removedAids: removedAids.map(key => key.slice(source.length + 1)) };
 }
 
 export function getAllReadProgress(): ReadProgress[] {
@@ -70,7 +73,9 @@ export function getAllReadProgress(): ReadProgress[] {
 
 export function upsertReadProgress(entry: ReadProgress): boolean {
   const all = loadAll();
-  all[makeKey(entry.source, entry.aid)] = entry;
+  const key = makeKey(entry.source, entry.aid);
+  if (all[key]?.updatedAt > entry.updatedAt) return false;
+  all[key] = entry;
   return saveAll(all);
 }
 
@@ -90,4 +95,32 @@ export function clearReadProgressAliases(aids: string[]): boolean {
     delete all[`eh:${aid}`];
   }
   return saveAll(all);
+}
+
+export function indexProgress(rows: ReadProgress[]) {
+  const index: Record<string, ReadProgress> = {};
+  for (const row of rows) {
+    if (!row?.aid || !Number.isFinite(row.updatedAt)) continue;
+    const key = makeKey("jm", row.aid);
+    if (!index[key] || row.updatedAt >= index[key].updatedAt) index[key] = { ...row, source: "jm" };
+  }
+  return index;
+}
+
+export async function initializeProgress(uid: string) {
+  selectReader(uid);
+  const rows = await invoke<ReadProgress[]>("api_read_progress_list", { uid });
+  if (!Array.isArray(rows) || readerUid() !== uid) return;
+  const local = Object.entries(loadAll())
+    .filter(([key, row]) => key.startsWith("jm:") && row && typeof row === "object")
+    .map(([key, row]) => ({ ...row, aid: row.aid || key.slice(3) }));
+  const merged = indexProgress([...local, ...rows]);
+  if (!saveAll(merged)) throw Error("阅读进度同步失败，请检查本地存储空间");
+}
+
+export async function replaceProgress(rows: ReadProgress[]) {
+  const uid = readerUid();
+  const index = indexProgress(rows);
+  await invoke("api_read_progress_replace", { uid, entries: Object.values(index) });
+  if (readerUid() === uid && !saveAll(index)) throw Error("无法更新本地进度");
 }

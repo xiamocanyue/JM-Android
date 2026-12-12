@@ -1,3 +1,6 @@
+import Modal from "../components/Modal";
+import { MoreVertical } from "lucide-react";
+import DownloadQueue, { enqueue, forgetDownload, useDownloads } from "../cache/DownloadQueue";
 /**
  * 已缓存：everything the local reading cache holds, with covers and titles.
  *
@@ -65,7 +68,7 @@ type CachedSort = "newest" | "size" | "title";
 const viewKey = "jm_view_cached";
 const sortKey = "jm_sort_cached";
 const cachedSortOptions = [
-  { value: "newest", label: "最近" },
+  { value: "newest", label: "最近更新" },
   { value: "size", label: "体积" },
   { value: "title", label: "标题" },
 ] as const;
@@ -241,8 +244,15 @@ export default function CachedPage(props: {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("");
-  const [deleting, setDeleting] = useState<Record<string, boolean>>({});
-  const [pendingDelete, setPendingDelete] = useState<CachedRow | null>(null);
+  const uid = String(props.session.user.uid);
+  const jobs = useDownloads(uid);
+  const [tab,setTab] = useState(0);
+  const [managing,setManaging] = useState(false);
+  const [selected,setSelected] = useState<string[]>([]);
+  const [menu,setMenu] = useState<CachedRow|null>(null);
+  const [pendingDelete,setPendingDelete] = useState<CachedRow[]>([]);
+  const [redownload,setRedownload] = useState(false);
+  const [busy,setBusy] = useState(false);
   const [openReaderLoading, setOpenReaderLoading] = useState<Record<string, boolean>>({});
   const mounted = useRef(true);
   const loadIdRef = useRef(0);
@@ -364,6 +374,9 @@ export default function CachedPage(props: {
 
   useEffect(() => {
     void load();
+    const refresh = () => void load();
+    window.addEventListener("jm:downloads", refresh);
+    return () => window.removeEventListener("jm:downloads", refresh);
   }, [load]);
 
   const visible = useMemo(() => {
@@ -407,43 +420,79 @@ export default function CachedPage(props: {
     }
   };
 
-  const confirmDelete = async () => {
-    const row = pendingDelete;
-    if (!row || deleting[row.aid]) return;
-    setDeleting((prev) => ({ ...prev, [row.aid]: true }));
-    let deleted = false;
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("api_read_cache_remove", { aid: row.aid });
-      setRows((prev) => prev.filter((r) => r.aid !== row.aid));
-      void refreshCachedAlbums();
-      showToast({ ok: true, text: `已删除缓存：${row.title || row.aid}` });
-      deleted = true;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      showToast({ ok: false, text: `删除缓存失败：${msg}` });
-    } finally {
-      setDeleting((prev) => ({ ...prev, [row.aid]: false }));
-      if (deleted) setPendingDelete(null);
+  const chosen = rows.filter(row=>selected.includes(row.aid));
+  const bytes = (items:CachedRow[])=>formatBytes(items.reduce((total,row)=>total+row.bytes,0));
+  const exitManage = ()=>{setSelected([]);setManaging(false);};
+  const start = (items:CachedRow[], verify=false) => {
+    for (const row of items) {
+      enqueue(uid,row.aid,{name:row.title},row.chapters.map(ch=>ch.id),verify);
     }
+    exitManage();
+    setMenu(null);
+    setTab(1);
   };
-
-  const pendingDeleteBusy = pendingDelete ? !!deleting[pendingDelete.aid] : false;
-  useEffect(() => registerBackHandler(() => {
-    if (!pendingDelete) goBack();
-    else if (!pendingDeleteBusy) setPendingDelete(null);
+  const ask = (items:CachedRow[],again=false)=>{
+    setMenu(null);
+    setRedownload(again);
+    setPendingDelete(items);
+  };
+  const remove = async () => {
+    if (busy) return;
+    setBusy(true);
+    const failed:string[]=[];
+    try {
+      const {invoke}=await import("@tauri-apps/api/core");
+      for(const row of pendingDelete) {
+        try {
+          await forgetDownload(row.aid);
+          await invoke("api_read_cache_remove",{aid:row.aid});
+          if (redownload) start([row]);
+        } catch { failed.push(row.aid); }
+      }
+      exitManage();
+      setPendingDelete([]);
+      await load();
+      void refreshCachedAlbums();
+      showToast({ ok:!failed.length, text:failed.length ? "删除失败 · JM"+failed.join("、JM") :
+        redownload ? "已重新加入下载" : "已删除 "+pendingDelete.length+" 部作品的本地文件" });
+    } finally { setBusy(false); }
+  };
+  useEffect(()=>registerBackHandler(()=>{
+    if (pendingDelete.length) { if(!busy) setPendingDelete([]); }
+    else if(menu) setMenu(null);
+    else if(managing) exitManage();
+    else goBack();
     return true;
-  }), [goBack, pendingDelete, pendingDeleteBusy]);
-
+  }),[pendingDelete,busy,menu,managing,goBack]);
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <button type="button" onClick={goBack} className="inline-flex min-h-10 items-center gap-1.5 self-start rounded-md px-1 text-sm font-medium text-zinc-700 hover:text-zinc-900">
         <ArrowLeft className="h-4 w-4" aria-hidden="true" />
         返回设置
       </button>
+      <div className="flex items-center gap-1 rounded-full bg-zinc-100 p-1 text-sm font-medium">
+        {["全部作品","下载任务 "+jobs.length,"异常 "+jobs.filter(j=>j.state==="有缺页").length].map((label,i)=>
+          <button key={i} aria-pressed={tab===i} onClick={()=>{exitManage();setTab(i)}}
+            className={"h-9 flex-1 rounded-full "+(tab===i?"bg-surface text-accent shadow-sm":"text-zinc-500")}>{label}</button>)}
+      </div>
+      {tab!==0 ? <DownloadQueue uid={uid} problems={tab===2} onOpen={props.onOpenComic}
+        onRemove={(aid,title,bytes)=>ask([rows.find(row=>row.aid===aid) ??
+          {aid,title,bytes,author:"",files:0,newestMs:0,cachedChapters:0,chapters:[]}])}/> : <>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-lg font-semibold">下载管理</h2>
+        <button className="h-9 px-3 text-sm font-medium text-accent" onClick={()=>managing?exitManage():setManaging(true)}>{managing?"完成":"管理"}</button>
+      </div>
+      {managing && <div className="flex flex-wrap items-center gap-x-4 rounded-xl border border-zinc-200 bg-surface px-3 py-2 text-xs text-accent">
+        <p className="w-full text-zinc-600">已选 {chosen.length} 部 · {bytes(chosen)}</p>
+        <button className="h-9" onClick={()=>setSelected([...new Set([...selected,...visible.map(r=>r.aid)])])}>全选当前</button>
+        <button className="h-9" onClick={()=>setSelected([...selected.filter(id=>!visible.some(r=>r.aid===id)),...visible.filter(r=>!selected.includes(r.aid)).map(r=>r.aid)])}>反选</button>
+        <button className="h-9 disabled:opacity-40" disabled={!chosen.length} onClick={()=>start(chosen,true)}>检查完整性</button>
+        <button className="h-9 disabled:opacity-40" disabled={!chosen.length} onClick={()=>start(chosen)}>补齐缺页</button>
+        <button className="h-9 text-red-600 disabled:opacity-40" disabled={!chosen.length} onClick={()=>ask(chosen)}>删除所选</button>
+      </div>}
       <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-zinc-200 bg-surface p-3 shadow-sm">
         <div className="font-mono text-[11px] tracking-wide text-zinc-500">
-          已缓存 · {rows.length} 个本子 · 共 {formatBytes(totalBytes)}
+          本地 · {rows.length} 部作品 · 共 {formatBytes(totalBytes)}
           {visible.length !== rows.length ? ` · 筛选出 ${visible.length} 个` : ""}
           {loading && rows.length > 0 ? " · 正在刷新…" : ""}
         </div>
@@ -535,33 +584,47 @@ export default function CachedPage(props: {
       ) : (
         <div className={viewMode === "card" ? "grid grid-cols-2 gap-x-4 gap-y-5 md:grid-cols-3" : "flex min-w-0 flex-col gap-2"}>
           {visible.map((row) => (
+            <div key={row.aid} className="relative min-w-0">
             <CachedItem
-              key={row.aid}
               row={row}
               viewMode={viewMode}
               reading={!!openReaderLoading[row.aid]}
-              deleteOpen={!!pendingDelete}
+              deleteOpen={!!pendingDelete.length || managing}
               onOpenComic={props.onOpenComic}
               onRead={() => void openReader(row)}
-              onDelete={() => setPendingDelete(row)}
+              onDelete={() => ask([row])}
             />
+            {managing ? <button aria-label={"选择 "+row.title} aria-pressed={selected.includes(row.aid)}
+              onClick={()=>setSelected(selected.includes(row.aid)?selected.filter(id=>id!==row.aid):[...selected,row.aid])}
+              className={"absolute inset-0 rounded-xl border-2 "+(selected.includes(row.aid)?"border-accent bg-accent/10":"border-transparent")}>
+              <span className="absolute left-1 top-1 grid h-7 w-7 place-items-center rounded-full border border-accent bg-surface text-accent">{selected.includes(row.aid)?"✓":""}</span>
+            </button> : <button aria-label={"管理 "+row.title} onClick={()=>setMenu(row)} className="absolute left-1 top-1 grid h-9 w-9 place-items-center rounded-full bg-black/65 text-white">
+              <MoreVertical className="h-5 w-5"/>
+            </button>}
+            </div>
           ))}
         </div>
       )}
-      <ConfirmDialog
-        open={!!pendingDelete}
-        title="确认删除缓存"
-        description={
-          pendingDelete
-            ? `将删除「${pendingDelete.title || pendingDelete.aid}」的本地缓存。阅读进度不会被清除。`
-            : undefined
-        }
-        confirmLabel="确认删除"
-        danger
-        busy={pendingDeleteBusy}
-        onCancel={() => setPendingDelete(null)}
-        onConfirm={() => void confirmDelete()}
-      />
+      </>}
+      {menu && <Modal label="作品管理" onClose={()=>setMenu(null)} className="w-[90%] max-w-sm rounded-2xl bg-surface p-4">
+        <div className="flex flex-col divide-y divide-zinc-200 text-sm [&>button]:h-11">
+          <h3 className="line-clamp-2 pb-3 text-center font-medium">{menu.title}</h3>
+          <button onClick={()=>{setMenu(null);props.onOpenComic(menu.aid)}}>查看详情</button>
+          <button onClick={()=>{setMenu(null);void openReader(menu)}}>继续阅读</button>
+          <button onClick={()=>start([menu],true)}>检查完整性</button>
+          <button onClick={()=>start([menu])}>检查并补齐</button>
+          <button onClick={()=>ask([menu],true)}>重新下载</button>
+          {jobs.some(job=>job.aid===menu.aid) && <button onClick={()=>{void forgetDownload(menu.aid);setMenu(null)}}>移除任务，保留文件</button>}
+          <button className="text-red-600" onClick={()=>ask([menu])}>删除本地文件</button>
+          <button onClick={()=>setMenu(null)}>取消</button>
+        </div>
+      </Modal>}
+      <ConfirmDialog open={!!pendingDelete.length} title={redownload?"重新下载作品":"删除本地文件"}
+        description={(pendingDelete.length===1?"《"+pendingDelete[0].title+"》":pendingDelete.length+" 部作品")+
+          (redownload?" 将先删除当前文件再联网下载，下载失败时原文件无法恢复。":" 预计释放 "+bytes(pendingDelete)+"，同时移除对应任务。")+
+          "本机共用缓存，保留阅读进度、收藏和关注。"}
+        confirmLabel={redownload?"确认重新下载":"确认删除"} danger busy={busy}
+        onCancel={()=>setPendingDelete([])} onConfirm={()=>void remove()}/>
     </div>
   );
 }

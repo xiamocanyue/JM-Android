@@ -32,26 +32,37 @@ test("home latest updates render as cards and open detail", async ({ page }) => 
   await expect(page.getByText("AID 50001", { exact: true })).toBeVisible();
 });
 
-test("home latest restores persisted data while SWR revalidates", async ({ page }) => {
+test("home latest restores persisted data while refreshing", async ({ page }) => {
   await installTauriMock(page, {
     latestItems: [{ id: "50003", name: "Persisted Recent", author: "Cached Author" }],
-    latestDelayMs: 800,
+  });
+  await page.addInitScript(() => {
+    const w = window as any;
+    const original = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === "api_category_search" && sessionStorage.stall) {
+        await new Promise(resolve => w.resume = resolve);
+      }
+      return original(cmd, args);
+    };
   });
 
   await page.goto("/#/home/home");
   await expect(page.getByText("Persisted Recent", { exact: true })).toBeVisible();
   await expect
-    .poll(() => page.evaluate(() => localStorage.getItem("jm_home_latest_v1:10001")))
+    .poll(() => page.evaluate(() => Object.keys(localStorage).find(k=>k.startsWith("jm_home_feed_v1:")) ?? null))
     .not.toBeNull();
 
+  await page.evaluate(() => sessionStorage.stall = "1");
   await page.reload();
-  await expect(page.getByText("Persisted Recent", { exact: true })).toBeVisible({ timeout: 300 });
-  await expect(page.getByRole("status", { name: "最近更新加载中" })).toHaveCount(0);
+  await expect(page.getByText("Persisted Recent", { exact: true })).toBeVisible();
+  await page.waitForFunction(() => !!(window as any).resume);
+  await page.evaluate(() => (window as any).resume());
 
   await expect
     .poll(() =>
       page.evaluate(() =>
-        ((window as any).__mockInvokeCalls as Array<{ cmd: string }>).filter((call) => call.cmd === "api_latest")
+        ((window as any).__mockInvokeCalls as Array<{ cmd: string }>).filter((call) => call.cmd === "api_category_search")
           .length,
       ),
     )
@@ -180,7 +191,7 @@ test("continuous reader preloads and keeps adjacent chapters scrollable both way
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const progress = JSON.parse(localStorage.getItem("jm_read_progress_v2") ?? "{}");
+        const progress = JSON.parse(localStorage.getItem("jm_read_progress_v2:10001") ?? "{}");
         return progress["jm:123"]?.chapterId;
       }),
     )
@@ -191,7 +202,7 @@ test("continuous reader preloads and keeps adjacent chapters scrollable both way
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const progress = JSON.parse(localStorage.getItem("jm_read_progress_v2") ?? "{}");
+        const progress = JSON.parse(localStorage.getItem("jm_read_progress_v2:10001") ?? "{}");
         return progress["jm:123"]?.chapterId;
       }),
     )
@@ -204,7 +215,7 @@ test("continuous reader preloads and keeps adjacent chapters scrollable both way
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const progress = JSON.parse(localStorage.getItem("jm_read_progress_v2") ?? "{}");
+        const progress = JSON.parse(localStorage.getItem("jm_read_progress_v2:10001") ?? "{}");
         return progress["jm:123"]?.chapterId;
       }),
     )
@@ -217,7 +228,7 @@ test("continuous reader preloads and keeps adjacent chapters scrollable both way
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const progress = JSON.parse(localStorage.getItem("jm_read_progress_v2") ?? "{}");
+        const progress = JSON.parse(localStorage.getItem("jm_read_progress_v2:10001") ?? "{}");
         return progress["jm:123"]?.chapterId;
       }),
     )
@@ -245,7 +256,7 @@ test("detail keeps work and chapter ids separate across reading navigation", asy
   await expect(page.getByText("类型：多话 · 共 2 话", { exact: true })).toBeVisible();
 
   const progressBeforeReading = await page.evaluate(() =>
-    JSON.parse(localStorage.getItem("jm_read_progress_v2") ?? "{}"),
+    JSON.parse(localStorage.getItem("jm_read_progress_v2:10001") ?? "{}"),
   );
   expect(progressBeforeReading).toEqual({});
 
@@ -255,7 +266,7 @@ test("detail keeps work and chapter ids separate across reading navigation", asy
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const all = JSON.parse(localStorage.getItem("jm_read_progress_v2") ?? "{}");
+        const all = JSON.parse(localStorage.getItem("jm_read_progress_v2:10001") ?? "{}");
         return all["jm:100"]?.chapterId;
       }),
     )
@@ -291,7 +302,7 @@ test("detail migrates aliased progress to the canonical work id", async ({ page 
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const all = JSON.parse(localStorage.getItem("jm_read_progress_v2") ?? "{}");
+        const all = JSON.parse(localStorage.getItem("jm_read_progress_v2:10001") ?? "{}");
         return {
           canonicalChapter: all["jm:100"]?.chapterId,
           canonicalPage: all["jm:100"]?.pageIndex,
@@ -903,7 +914,7 @@ test("启动时自动登录，不需要先进入书架或签到页", async ({ pa
     .poll(() =>
       page.evaluate(() => {
         const calls = (window as any).__mockInvokeCalls as Array<{ cmd: string; args: any }>;
-        const latestCalls = calls.filter((x) => x.cmd === "api_latest");
+        const latestCalls = calls.filter((x) => x.cmd === "api_category_search");
         return latestCalls.length > 0 &&
           latestCalls.every((x) => String(x.args?.cookies?.AVS ?? "") === "e2e-relogin");
       }),

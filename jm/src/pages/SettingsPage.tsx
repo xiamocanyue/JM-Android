@@ -1,17 +1,16 @@
+import Diagnostics from "../settings/Diagnostics";
+import BackupPanel from "../settings/BackupPanel";
+import { forgetDownload } from "../cache/DownloadQueue";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink } from "react-router-dom";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 
 import { isAccountSession, type Session } from "../auth/session";
 import { refreshCachedAlbums } from "../cache/cachedAlbums";
-import { exportFollowedAuthorsBackup, importFollowedAuthorsBackup, normalizeAuthorKey } from "../follow/followedAuthors";
+import { normalizeAuthorKey } from "../follow/followedAuthors";
 import {
   addPriorityRecommendTag,
-  exportMutedRecommendTagsBackup,
-  exportPriorityRecommendTagsBackup,
   getRecommendTagProfileSummary,
-  importMutedRecommendTagsBackup,
-  importPriorityRecommendTagsBackup,
   movePriorityRecommendTagFirst,
   muteRecommendTag,
   removePriorityRecommendTag,
@@ -51,7 +50,7 @@ import {
   subscribeSettings,
 } from "../settings/userSettings";
 import { hasAndroidShell, registerBackHandler } from "../platform/shell";
-import { exportSharedBooklistsBackup, getSharedBooklists, importSharedBooklistsBackup, subscribeSharedBooklists } from "../share/sharedLists";
+import { getSharedBooklists, subscribeSharedBooklists } from "../share/sharedLists";
 import { formatHoursText } from "../stats/heatmap";
 import { listDays, summarize } from "../stats/readStats";
 import {
@@ -155,7 +154,7 @@ const UPDATE_DOWNLOAD_PROGRESS_EVENT = "app-update-download-progress";
 function buildChannelFromVersion(version: string) {
   const trimmed = version.trim();
   const plusIdx = trimmed.indexOf("+");
-  if (plusIdx < 0) return "dev";
+  if (plusIdx < 0) return /^\d+\.\d+\.\d+$/.test(trimmed) ? "release" : "dev";
   const tag = trimmed.slice(plusIdx + 1).trim();
   if (!tag) return "dev";
   return tag.startsWith("jm-") ? "release" : "dev";
@@ -363,21 +362,6 @@ function RecommendPreferences({ uid }: { uid: string | null }) {
   );
 }
 
-function importBackupPreferences(extraJson: string): boolean {
-  try {
-    const data: unknown = JSON.parse(extraJson);
-    if (!data || typeof data !== "object" || !("version" in data) || data.version !== 1) return false;
-    const results: boolean[] = [];
-    if ("followedAuthors" in data) results.push(importFollowedAuthorsBackup(data.followedAuthors));
-    if ("mutedRecommendTags" in data) results.push(importMutedRecommendTagsBackup(data.mutedRecommendTags));
-    if ("priorityRecommendTags" in data) results.push(importPriorityRecommendTagsBackup(data.priorityRecommendTags));
-    if ("sharedBooklists" in data) results.push(importSharedBooklistsBackup(data.sharedBooklists));
-    return results.length > 0 && results.every(Boolean);
-  } catch {
-    return false;
-  }
-}
-
 export default function SettingsPage(props: { session: Session; onLogout: () => void }) {
   const [recentReadingHours] = useState(() => formatHoursText(summarize(listDays()).thisWeekMs));
   const [sharedLists, setSharedLists] = useState(getSharedBooklists);
@@ -400,6 +384,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   const [socksProxy, setSocksProxy] = useState("");
   const [proxyLoading, setProxyLoading] = useState(false);
   const [proxyMsg, setProxyMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [manualBase, setManualBase] = useState("");
   const [apiBase, setApiBase] = useState("");
   const [apiBaseList, setApiBaseList] = useState<string[]>([]);
   const [apiLatency, setApiLatency] = useState<Record<string, ApiLatencyCell>>({});
@@ -525,6 +510,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
         }
       }
       setApiLatency(next);
+      setApiBase(await invoke<string>("api_api_base_current"));
     } catch {
       setApiLatency({});
     } finally {
@@ -534,13 +520,14 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
 
   const selectApiBase = useCallback(
     async (base: string) => {
-      if (!base || base === apiBase) return;
+      if (base === manualBase) return;
       setApiBaseSwitching(base);
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const selected = await invoke<string>("api_api_base_select", { base });
         setApiBase(selected);
-        showToast({ ok: true, text: `已切换 API 域名：${selected}` });
+        setManualBase(base);
+        showToast({ ok: true, text: base ? "已优先使用 "+selected : "已恢复自动选线" });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         showToast({ ok: false, text: `切换失败：${msg}` });
@@ -548,7 +535,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
         setApiBaseSwitching(null);
       }
     },
-    [apiBase, showToast],
+    [manualBase, showToast],
   );
 
   useEffect(() => {
@@ -557,8 +544,9 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
       try {
         setProxyLoading(true);
         const { invoke } = await import("@tauri-apps/api/core");
-        const cfg = await invoke<{ socksProxy?: string | null }>("api_config_get");
+        const cfg = await invoke<{ socksProxy?: string | null; apiBaseSelected?: string }>("api_config_get");
         if (cancelled) return;
+        setManualBase(cfg?.apiBaseSelected ?? "");
         setSocksProxy(typeof cfg?.socksProxy === "string" ? cfg.socksProxy : "");
       } catch (e) {
         if (cancelled) return;
@@ -737,6 +725,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
     setCacheError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
+      await forgetDownload();
       const stats = await invoke<ReadCacheStats>("api_read_cache_cleanup");
       setCacheStats(stats);
       void refreshCachedAlbums();
@@ -763,6 +752,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
     setCacheError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
+      await forgetDownload(aid);
       const stats = await invoke<{
         totalBytes: number;
         totalFiles: number;
@@ -864,7 +854,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
       <div className="grid grid-cols-2 gap-3">
         <SettingsShortcut to="/home/daily" title="每日签到" subtitle="去签到" Icon={CalendarCheck} />
         <SettingsShortcut to="/home/heatmap" title="当月阅读热力图" subtitle={`近 7 天 ${recentReadingHours}`} Icon={CalendarDays} fromSettings />
-        <SettingsShortcut to="/home/cached" title="已缓存漫画" subtitle={cacheStats ? `${formatBytes(cacheStats.totalBytes)} · ${cacheStats.totalComics} 本` : "查看本地缓存"} Icon={HardDriveDownload} fromSettings />
+        <SettingsShortcut to="/home/cached" title="下载管理" subtitle={cacheStats ? `${formatBytes(cacheStats.totalBytes)} · ${cacheStats.totalComics} 本` : "查看本地缓存"} Icon={HardDriveDownload} fromSettings />
         <SettingsShortcut to="/home/shared" title="他人分享" subtitle={`${sharedLists.length} 个书单 · ${totalSharedCount} 条`} Icon={Share2} fromSettings />
       </div>
 
@@ -1376,7 +1366,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
                         <div key={base} className="contents">
                           <button
                             type="button"
-                            disabled={active || apiDomainRefreshing || apiBaseSwitching != null}
+                            disabled={base === manualBase || apiDomainRefreshing || apiBaseSwitching != null}
                             onClick={() => void selectApiBase(base)}
                             className={`flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-zinc-50 disabled:opacity-60 ${
                               active ? "text-emerald-600" : "text-zinc-700"
@@ -1390,7 +1380,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
                             )}
                             <span className="min-w-0 flex-1 truncate">{base}</span>
                             {switching ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : null}
-                            {active ? <span className="shrink-0 text-[10px]">当前</span> : null}
+                            {active ? <span className="shrink-0 text-[10px]">{manualBase===base?"手选":"自动"}</span> : null}
                           </button>
                           <div
                             className={`text-center ${
@@ -1408,86 +1398,19 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
                   )}
                 </div>
 
-                <div className="mt-2 text-xs text-zinc-500">选择后作为优先域名；请求失败时仍会自动切换。</div>
+                <div className="mt-3 flex items-center justify-between gap-3 text-xs text-zinc-500">
+                  <span>{manualBase ? "手选线路优先，读取失败可回退到其他线路。" : "自动选线 · 按近 30 分钟内的响应速度和失败率排序，可点击域名手动指定。"}</span>
+                  {manualBase && <button type="button" className="h-9 shrink-0 text-accent" disabled={apiBaseSwitching!=null} onClick={()=>void selectApiBase("")}>恢复自动</button>}
+                </div>
               </section>
             </div>
           </details>
 
           <details className={subDetailsClass}>
-            <SettingsSummary title="数据备份" subtitle="导入或导出 ZIP" />
-            <div className="border-t border-zinc-200 p-4">
-              <p className="text-xs leading-5 text-zinc-600">
-                ZIP 备份包含阅读进度、关注作者、推荐标签偏好和本地分享书单，兼容旧版备份包。
-              </p>
-              <div className="mt-3 flex items-center gap-2">
-                <button
-                  type="button"
-                  className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-                  onClick={() => {
-                    void (async () => {
-                      try {
-                        const { invoke } = await import("@tauri-apps/api/core");
-                        const extraJson = JSON.stringify({
-                          version: 1,
-                          followedAuthors: exportFollowedAuthorsBackup(),
-                          mutedRecommendTags: exportMutedRecommendTagsBackup(),
-                          priorityRecommendTags: exportPriorityRecommendTagsBackup(),
-                          sharedBooklists: exportSharedBooklistsBackup(),
-                        });
-                        const res = await invoke<{ path: string }>("api_read_progress_export", { path: null, extraJson });
-                        showToast({ ok: true, text: `已导出：${res.path}` });
-                      } catch (e) {
-                        const msg = e instanceof Error ? e.message : String(e);
-                        showToast({ ok: false, text: `导出失败：${msg}` });
-                      }
-                    })();
-                  }}
-                >
-                  导出
-                </button>
-                <button
-                  type="button"
-                  className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50"
-                  onClick={() => {
-                    void (async () => {
-                      try {
-                        const { invoke } = await import("@tauri-apps/api/core");
-                        const path = window.prompt("导入路径（zip 包）");
-                        if (!path || !path.trim()) {
-                          showToast({ ok: false, text: "导入路径不能为空" });
-                          return;
-                        }
-                        const result = await invoke<{ extraJson?: string | null; hasProgressDb?: boolean }>("api_read_progress_import", {
-                          path: path.trim(),
-                        });
-                        const extraJson = result.extraJson;
-                        const hasPreferences = typeof extraJson === "string";
-                        const preferencesImported = hasPreferences && importBackupPreferences(extraJson);
-                        if (preferencesImported) {
-                          showToast({
-                            ok: true,
-                            text: result.hasProgressDb ? "本地偏好与书单已立即生效，阅读进度请重启应用生效" : "本地数据已导入并生效",
-                          });
-                        } else if (result.hasProgressDb) {
-                          showToast({
-                            ok: !hasPreferences,
-                            text: hasPreferences ? "偏好未能完整导入，阅读进度请重启应用生效" : "阅读进度已导入，请重启应用生效",
-                          });
-                        } else {
-                          showToast({ ok: false, text: hasPreferences ? "偏好未能完整导入" : "备份未包含可导入的数据" });
-                        }
-                      } catch (e) {
-                        const msg = e instanceof Error ? e.message : String(e);
-                        showToast({ ok: false, text: `导入失败：${msg}` });
-                      }
-                    })();
-                  }}
-                >
-                  导入
-                </button>
-              </div>
-            </div>
+            <SettingsSummary title="数据备份与清理" subtitle="导入或导出 ZIP" />
+            <BackupPanel />
           </details>
+          <Diagnostics />
         </div>
       </details>
 

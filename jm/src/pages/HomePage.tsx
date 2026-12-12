@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { feedSnapshots, loadHomeFeed, saveHomeFeed } from "../cache/homeFeed";
+import { validAlbum } from "../sources/albumGuard";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import useSWR from "swr";
 import { ChevronRight, RefreshCw } from "lucide-react";
@@ -16,10 +18,10 @@ import ListViewToggle from "../components/ListViewToggle";
 import PullRefreshContainer from "../components/PullRefreshContainer";
 import VirtualGrid from "../components/VirtualGrid";
 import { getImgBase } from "../config/endpoints";
-import { useAlbumFeed, type AlbumEntry, type AlbumFeedPage, type AlbumFeedSnapshot } from "../hooks/useAlbumFeed";
+import { useAlbumFeed, type AlbumEntry, type AlbumFeedPage } from "../hooks/useAlbumFeed";
 import { type ViewMode, usePersistedViewMode } from "../hooks/usePersistedViewMode";
 import {
-  getFavoriteRecommendations, getRecommendPreferenceVersion, subscribeRecommendPreferences,
+  getFavoriteRecommendations, recommendationPreview, getRecommendPreferenceVersion, subscribeRecommendPreferences,
   type RecommendationResult, type RecommendedAlbum,
 } from "../recommend/favoriteRecommend";
 import { readStorage, writeStorage } from "../utils/storage";
@@ -42,7 +44,6 @@ const HOME_VIEW_KEY = "jm_view_home_latest";
 type HomeFilter = (typeof HOME_FILTERS)[number];
 type FeedMode = (typeof FEED_MODES)[number];
 
-const feedSnapshots = new Map<string, { feed: AlbumFeedSnapshot; scrollY: number }>();
 const lastModeByUid = new Map<string, FeedMode>();
 
 function isRecord(value: unknown): value is RawRecord {
@@ -169,6 +170,7 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
   const cookiesRef = useRef(cookies);
   cookiesRef.current = cookies;
   const [position] = useState(() => feedSnapshots.get(feedKey));
+  const [initial] = useState(() => position?.feed ?? loadHomeFeed(feedKey));
   const [viewMode, setViewMode] = usePersistedViewMode(HOME_VIEW_KEY, "card");
   const latest = mode.sort === "mr";
   const filtered = latest && homeFilter !== "全部";
@@ -179,8 +181,15 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
       category: "0", sort: mode.sort, page: String(page), cookies: loadSession()?.cookies ?? cookiesRef.current,
     });
     const list = extractList(raw);
-    const cards = list.filter(isRecord).map(normalizeFeedItem);
-    const items = cards.filter(({ aid, category }) => aid && aid !== "-1" &&
+    const cards = list.filter(isRecord).map((row, index) => {
+      const card = normalizeFeedItem(row,index);
+      return validAlbum(card.aid,card.title,card.author,row.cover ?? row.cover_url ?? row.image) ? card : null;
+    }).filter((row):row is NonNullable<typeof row> => row!==null);
+    if ((!cards.length && list.length) || (!Array.isArray(raw) && (!isRecord(raw) ||
+        !["content","list","data","albums","items","results"].some(key => Array.isArray(raw[key]) || isRecord(raw[key]))))) {
+      throw Error("作品列表数据异常，请刷新重试");
+    }
+    const items = cards.filter(({ category }) =>
       (!filtered || category.replace(/單行本/g, "单行本").includes(homeFilter)));
     const rawTotal = isRecord(raw) ? raw.total : undefined;
     const total = typeof rawTotal === "number" || (typeof rawTotal === "string" && rawTotal.trim())
@@ -196,18 +205,23 @@ function HomeFeed({ feedKey, session, onAuthExpired, onOpenComic, mode, homeFilt
   }, [filtered, homeFilter, mode.sort]);
 
   const { feed, busy, failure, refresh: refreshFeed, loadMore, retry } = useAlbumFeed(
-    fetchPage, onAuthExpired, position?.feed, { maxPagesPerFill: filtered ? 5 : 4 },
+    fetchPage, onAuthExpired, initial, {
+      maxPagesPerFill: filtered ? 5 : 4, firstScreenSize: 6, revalidate: !position,
+    },
   );
+  useEffect(() => {
+    if (!busy && !failure && feed !== initial) saveHomeFeed(feedKey,feed);
+  },[feedKey,feed,busy,failure,initial]);
   const cards = feed.buffer.slice(0, feed.limit);
   // A sparse filter can leave the footer in view after every batch.
-  const needsManualContinuation = filtered && !busy && !failure && feed.hasMore && cards.length < feed.limit;
+  const needsManualContinuation = filtered && !busy && !failure && feed.hasMore && cards.length < 6;
   const latestFeed = useRef(feed);
   const scrollY = useRef(position?.scrollY ?? 0);
   const savePosition = useCallback(() => {
-    if (latestFeed.current.nextPage > 1) {
+    if (loadSession() && latestFeed.current.nextPage > 1 && (position || latestFeed.current !== initial)) {
       feedSnapshots.set(feedKey, { feed: latestFeed.current, scrollY: scrollY.current });
     }
-  }, [feedKey]);
+  }, [feedKey,initial,position]);
 
   useLayoutEffect(() => {
     latestFeed.current = feed;
@@ -388,13 +402,13 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
 }) {
   const [searchParams] = useSearchParams();
   const searchActive = searchParams.get("search") === "1" || searchParams.has("q");
-  const uid = String(session.user.uid).trim();
+  const uid = String(session.user.uid ?? "guest").trim() || "guest";
   const [homeFilter, setHomeFilter] = useState<HomeFilter>(() => {
     const stored = readStorage("jm_home_filter");
     return HOME_FILTERS.find((filter) => filter === stored) ?? "全部";
   });
   const [mode, setMode] = useState(() => lastModeByUid.get(uid) ?? FEED_MODES[0]);
-  const feedKey = `${uid}:${mode.sort}:${homeFilter}`;
+  const feedKey = JSON.stringify([uid,mode.sort,homeFilter]);
 
   useEffect(() => {
     writeStorage("jm_home_filter", homeFilter);
@@ -405,6 +419,8 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
     subscribeRecommendPreferences, () => getRecommendPreferenceVersion(uid),
   );
   const recommendationScope = !searchActive && accountSession ? `${uid}:${recommendPrefVersion}` : null;
+  const preview = useMemo(() => recommendationScope ? recommendationPreview(uid) : undefined,
+    [uid, recommendationScope]);
   const activeRecommendationScope = useRef(recommendationScope);
   useLayoutEffect(() => { activeRecommendationScope.current = recommendationScope; }, [recommendationScope]);
   const recommendationRefresh = useRef<{ scope: string; forceFavoritesRefresh: boolean } | null>(null);
@@ -431,6 +447,7 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
       }, onAuthExpired);
     },
     {
+      fallbackData: preview,
       revalidateOnFocus: false,
       revalidateOnReconnect: false,
       shouldRetryOnError: false,

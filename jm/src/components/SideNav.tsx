@@ -1,3 +1,5 @@
+import { useUnread } from "../follow/Updates";
+import { readerUid } from "../reading/account";
 import type { ReactNode } from "react";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { CalendarCheck, Clock, Heart, Home, Settings, Users } from "lucide-react";
@@ -21,6 +23,7 @@ function Section(props: { title: string; children: ReactNode }) {
 }
 
 function MobileBottomNav() {
+  const count = useUnread(readerUid());
   const { pathname } = useLocation();
 
   return (
@@ -48,7 +51,9 @@ function MobileBottomNav() {
                 className={`h-[3px] w-4 rounded-full ${active ? "bg-accent" : ""}`}
                 aria-hidden="true"
               />
-              <Icon className="h-5 w-5" aria-hidden="true" />
+              <span className="relative"><Icon className="h-5 w-5" aria-hidden="true" />
+                {mobileLabel==="关注" && count>0 && <span aria-label={count+" 条未读"} className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-red-500"/>}
+              </span>
               <span className="truncate text-[10px]">{mobileLabel}</span>
             </Link>
           );

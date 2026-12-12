@@ -91,7 +91,7 @@ function normalizeImgUrl(p: string, chapterId: string): string {
 }
 
 function numKey(s: string): number | null {
-  const m = s.match(/\d+/);
+  const m = (s.split("/").pop() ?? s).match(/^\d+/);
   if (!m) return null;
   const n = Number(m[0]);
   return Number.isFinite(n) ? n : null;
@@ -99,7 +99,7 @@ function numKey(s: string): number | null {
 
 function pictureNameFromPath(p: string): string {
   const base = p.split("/").pop() ?? p;
-  return base.split(".")[0] ?? "";
+  return base.split(/[?#]/)[0];
 }
 
 function toAuthorText(v: unknown): string {
@@ -129,7 +129,7 @@ function firstChapterId(album: JmAlbum | null | undefined): string {
 }
 
 /** Orders the chapter's file names and turns them into reader images. */
-function buildJmImages(raw: unknown, chapterId: string): ReadImage[] {
+export function buildJmImages(raw: unknown, chapterId: string): ReadImage[] {
   const list = Array.isArray((raw as JmChapter | null)?.images)
     ? (raw as JmChapter).images!
     : [];

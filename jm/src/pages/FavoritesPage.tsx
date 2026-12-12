@@ -1,3 +1,6 @@
+import { useUnread } from "../follow/Updates";
+import { readerUid } from "../reading/account";
+import { favoriteRequestStamp } from "../cache/favoriteIds";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { CheckSquare, FolderInput, Loader2, RefreshCw, Share2, Square, Trash2 } from "lucide-react";
@@ -100,7 +103,9 @@ function FavoriteItem(props: {
   const selectedRing = picked ? "ring-2 ring-zinc-900/30" : "";
   const pressFeedback = batchMode || blocked ? "" : "transition-transform active:scale-[0.98]";
   const check = picked ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4" />;
-  const coverImage = <CoverImage src={cover} alt={title} aid={aid} className="h-full w-full object-cover" />;
+  const unread = useUnread(readerUid(), aid);
+  const coverImage = <><CoverImage src={cover} alt={title} aid={aid} className="h-full w-full object-cover" />
+    {!batchMode && unread > 0 && <span className="absolute right-1 top-1 rounded-full bg-red-500 px-1.5 text-[10px] text-white">{unread} 未读</span>}</>;
 
   if (viewMode === "card") {
     return (
@@ -254,10 +259,11 @@ function FavoriteFolder(props: FavoritesProps & {
   });
   const fetchPage = useCallback(async (page: number) => {
     const { invoke } = await import("@tauri-apps/api/core");
+    const stamp = favoriteRequestStamp(sessionUid);
     const result = parseAlbumPage(await invoke("api_favorites", {
       page: String(page), sort: favoriteSort, folderId: favoriteFolderId, cookies: getCookies(),
     }), "收藏");
-    recordFavoriteIds(sessionUid, result.items.map((item) => item.aid));
+    recordFavoriteIds(sessionUid, result.items.map((item) => item.aid), stamp);
     recordFavoriteAlbumMeta(sessionUid, result.items.map(({ aid, author }) => ({ aid, author })));
     return result;
   }, [favoriteFolderId, favoriteSort, getCookies, sessionUid]);

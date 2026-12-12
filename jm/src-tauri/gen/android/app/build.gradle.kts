@@ -26,6 +26,9 @@ android {
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.aa.jm"
+        if (System.getenv("JM_TEST_APK") == "1") {
+            applicationIdSuffix = ".test"
+        }
         minSdk = 24
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()

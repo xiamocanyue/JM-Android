@@ -1,3 +1,4 @@
+import { validAlbum } from "../sources/albumGuard";
 /**
  * Search source adapter.
  *
@@ -77,14 +78,14 @@ export function createJmSearchAdapter(): SearchAdapter {
       const total = typeof rawTotal === "number" || (typeof rawTotal === "string" && rawTotal.trim())
         ? Number(rawTotal) : NaN;
       return {
-        list: Array.isArray(data?.content) ? data.content : [],
+        list: Array.isArray(data?.content) ? data.content.filter((row:any) => validAlbum(row?.id,row?.name ?? row?.title,row?.author,row?.cover)) : [],
         total: Number.isFinite(total) && total >= 0 ? total : null,
       };
     },
 
     itemId(item) {
       const raw = (item as any)?.id;
-      return typeof raw === "string" || typeof raw === "number" ? String(raw) : "";
+      return typeof raw === "string" || typeof raw === "number" ? String(raw).trim() : "";
     },
     itemTitle(item) {
       return text((item as any)?.name) || text((item as any)?.title);

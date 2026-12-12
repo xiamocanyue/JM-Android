@@ -1,3 +1,6 @@
+import { markRead } from "../follow/Updates";
+import { useReaderControls } from "../reading/useReaderControls";
+import { readerUid } from "../reading/account";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
@@ -376,6 +379,7 @@ type ReadingImageListProps = {
   aid: string;
   chapterId: string;
   readTitle?: string;
+  readAuthor?: string;
   coverUrl?: string;
   startPage?: number;
   images: ReadImage[];
@@ -410,6 +414,7 @@ const ReadingImageList = memo(function ReadingImageList(props: ReadingImageListP
   } = useReadingWindow({
     aid: props.aid,
     readTitle: props.readTitle,
+    readAuthor: props.readAuthor,
     coverUrl: props.coverUrl,
     startPage: props.startPage,
     imagesLength: props.images.length,
@@ -858,6 +863,7 @@ function useChapterLoad(params: {
 function useReadingWindow(params: {
   aid: string;
   readTitle?: string;
+  readAuthor?: string;
   coverUrl?: string;
   startPage?: number;
   imagesLength: number;
@@ -1073,19 +1079,22 @@ function useReadingWindow(params: {
             source: "jm",
             updatedAt: Date.now(),
             title: params.readTitle,
+            author: params.readAuthor,
             coverUrl: params.coverUrl || undefined,
             chapterId: params.chapterMeta.chapterId,
             chapterSort: params.chapterMeta.chapterSort,
             chapterName: params.chapterMeta.chapterName,
             pageIndex: nextPage,
           };
+          const uid = readerUid();
           pendingPageWriteRef.current = () => {
+            if (uid !== readerUid()) return;
             try {
               upsertReadProgress(entry);
               void (async () => {
                 try {
                   const { invoke } = await import("@tauri-apps/api/core");
-                  await invoke("api_read_progress_upsert", { entry });
+                  await invoke("api_read_progress_upsert", { uid, entry });
                 } catch {
                   // ignore
                 }
@@ -1124,6 +1133,7 @@ function useReadingWindow(params: {
     params.overscan,
     params.pageIndexRef,
     params.readTitle,
+    params.readAuthor,
     params.standalone,
     totalHeight,
   ]);
@@ -1184,6 +1194,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
   chapterItem: ChapterNavItem;
   startPage?: number;
   readTitle: string;
+  readAuthor?: string;
   coverUrl: string;
   effectiveScale: number;
   nightFilter?: NightFilter;
@@ -1381,6 +1392,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
         aid={props.aid}
         chapterId={chapterId}
         readTitle={props.readTitle}
+        readAuthor={props.readAuthor}
         coverUrl={props.coverUrl}
         startPage={props.startPage}
         images={images}
@@ -1545,12 +1557,36 @@ export default function ReadingPage(props: {
     const node = sectionRefs.current.get(anchor.chapterId);
     if (!node) return;
     const delta = node.getBoundingClientRect().top - anchor.top;
-    if (Math.abs(delta) >= 1) window.scrollBy({ top: delta, left: 0, behavior: "auto" });
+    if (Math.abs(delta) >= 1) window.scrollBy({ top: delta, left: 0, behavior: "instant" });
+    // A prepended chapter starts as a loading placeholder. Track its later
+    // height changes in document coordinates, independent of the user's scroll.
+    let offset = node.getBoundingClientRect().top + window.scrollY;
+    const adjustOffset = () => {
+      const next = node.getBoundingClientRect().top + window.scrollY;
+      const shift = next - offset;
+      offset = next;
+      if (Math.abs(shift) >= 1) window.scrollBy({ top: shift, behavior: "instant" });
+    };
+    // React can replace the placeholder before the next animation frame.
+    // Correct the scroll position before the viewport check selects a chapter.
+    const mutations = new MutationObserver(adjustOffset);
+    const observer = new ResizeObserver(adjustOffset);
+    for (let sibling = node.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+      if (!sibling.hasAttribute("data-reading-chapter")) continue;
+      observer.observe(sibling);
+      mutations.observe(sibling, {
+        subtree: true, childList: true, attributeFilter: ["style", "class"],
+      });
+    }
+    return () => {
+      observer.disconnect();
+      mutations.disconnect();
+    };
   }, [segmentIndices]);
 
   const routeKey = props.aid + "\u0000" + props.chapterId + "\u0000" + chapterSignature;
   const previousRouteKeyRef = useRef(routeKey);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (previousRouteKeyRef.current === routeKey) return;
     previousRouteKeyRef.current = routeKey;
     leavingRef.current = false;
@@ -1650,13 +1686,20 @@ export default function ReadingPage(props: {
     [chapterWindow, commitSegmentIndices, continuousReading, sortedChapters],
   );
 
+  // Single-chapter navigation must not use the previous segment's late activity.
   const activeChapterIndex = useMemo(
-    () =>
-      sortedChapters.findIndex(
+    () => !continuousReading ? routeChapterIndex : sortedChapters.findIndex(
         (chapter) => toNavigationId(chapter.id) === activeActivity.chapterId,
       ),
-    [activeActivity.chapterId, sortedChapters],
+    [continuousReading, routeChapterIndex, activeActivity.chapterId, sortedChapters],
   );
+  // A second key event may arrive after history.replace but before React
+  // commits the new route. Base it on the requested chapter immediately.
+  const navigationIndex = useRef(activeChapterIndex);
+  useLayoutEffect(() => {
+    navigationIndex.current = activeChapterIndex;
+  }, [activeChapterIndex, routeKey, continuousReading]);
+
   const previousChapter =
     activeChapterIndex > 0 ? sortedChapters[activeChapterIndex - 1] : null;
   const nextChapter =
@@ -1676,6 +1719,7 @@ export default function ReadingPage(props: {
           text: feedbackText ?? "正在切换到 " + chapterTitle,
           durationMs: 1200,
         });
+        if (targetIndex >= 0) navigationIndex.current = targetIndex;
         props.onOpenChapter(chapterId, chapterTitle);
         return;
       }
@@ -1707,6 +1751,7 @@ export default function ReadingPage(props: {
   useEffect(() => {
     if (!rootAid || !activeActivity.chapterId) return;
     const clock = startReadingClock(rootAid, activeActivity.chapterId);
+    markRead(readerUid(),rootAid,activeActivity.chapterId);
     return () => clock.stop();
   }, [rootAid, activeActivity.chapterId]);
 
@@ -1822,7 +1867,9 @@ export default function ReadingPage(props: {
         window.matchMedia("(min-width: 768px)").matches
       ) {
         event.preventDefault();
-        const target = event.key === "ArrowLeft" ? previousChapter : nextChapter;
+        const index = navigationIndex.current;
+        if (index < 0) return;
+        const target = sortedChapters[index + (event.key === "ArrowLeft" ? -1 : 1)];
         if (target) {
           const title = formatChapterTitle(target);
           handleOpenChapter(
@@ -1847,15 +1894,26 @@ export default function ReadingPage(props: {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleBack, handleOpenChapter, nextChapter, previousChapter]);
+  }, [handleBack, handleOpenChapter, sortedChapters]);
 
   const handleRefresh = useCallback(async () => {
     const reload = reloadRefs.current.get(activeActivity.chapterId);
     if (reload) await reload();
   }, [activeActivity.chapterId]);
 
+  const controls = useReaderControls({
+    id: activeActivity.chapterId, page: activeActivity.page, total: activeActivity.total,
+    continuous: continuousReading, hasNext: Boolean(nextChapter),
+    chapter(direction) {
+      const chapter = direction > 0 ? nextChapter : previousChapter;
+      if (chapter) handleOpenChapter(toNavigationId(chapter.id), formatChapterTitle(chapter));
+    },
+    jump(page) { pageJumpRefs.current.get(activeActivity.chapterId)?.(page); },
+  });
   return (
     <ReadingPullContainer
+      onRootClick={controls.tap}
+      onSwipe={controls.swipe}
       rootRef={rootRef}
       zoomResetRef={resetZoomRef}
       className="safe-area-top relative min-h-screen select-none overflow-clip bg-zinc-100 px-4 pt-4 pb-[calc(var(--safe-area-bottom,0px)+5.5rem)] text-zinc-900 [overflow-anchor:none] sm:px-6 sm:pt-6"
@@ -1870,7 +1928,10 @@ export default function ReadingPage(props: {
       resetKey={props.aid + "-" + props.chapterId + "-" + (continuousReading ? "continuous" : "single")}
     >
       <div className="mx-auto flex w-full min-w-0 max-w-[900px] flex-col gap-4">
+        {controls.overlay}
         <ReadingPageMenu
+          controls={controls.panel}
+          running={controls.running}
           chapterTitle={activeActivity.chapterTitle}
           chapters={sortedChapters}
           chapterId={activeActivity.chapterId}
@@ -1908,6 +1969,7 @@ export default function ReadingPage(props: {
               chapterItem={chapterItem}
               startPage={chapterId === props.chapterId ? props.startPage : undefined}
               readTitle={localFavTitle}
+              readAuthor={albumMeta?.author}
               coverUrl={coverUrl}
               effectiveScale={effectiveScale}
               nightFilter={nightFilter}

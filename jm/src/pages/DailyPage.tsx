@@ -1,8 +1,7 @@
 /**
  * 签到（每日打卡）。
  *
- * 后端命令早就有（`api_daily` / `api_daily_check`），之前只有 App 启动时的自动打卡在用，
- * 没有任何界面。这里的取值都按接口实际返回的字段来：
+ * 自动与手动签到共用 auth/daily，交由服务端日历确认最终状态。
  *
  *   GET /daily?user_id=…  →  daily_id / event_name / currentProgress /
  *                            three_days_coin / three_days_exp / seven_days_coin / seven_days_exp /
@@ -14,60 +13,19 @@ import useSWR from "swr";
 import { CalendarCheck, Coins, Loader2, RefreshCw, Sparkles } from "lucide-react";
 
 import type { Session } from "../auth/session";
-import { isAccountSession, loadSession } from "../auth/session";
-import { actionErrorText, isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
+import { isAccountSession } from "../auth/session";
+import { checkIn as submitDaily, readDaily, isSignedToday, failureReason, type DailyInfo, type CalendarCell } from "../auth/daily";
+import { isAuthExpiredError, requestErrorText } from "../auth/errors";
 import Button from "../components/Button";
 import Loading from "../components/Loading";
 import { useToast } from "../components/Toast";
 
 const AUTO_SIGN_KEY = "jm_auto_sign";
 
-type CalendarCell = {
-  date: string;
-  signed: boolean | null;
-  bonus: boolean;
-};
-
-type DailyInfo = {
-  daily_id?: string | number;
-  event_name?: string;
-  currentProgress?: string | number;
-  three_days_coin?: string | number;
-  three_days_exp?: string | number;
-  seven_days_coin?: string | number;
-  seven_days_exp?: string | number;
-  record?: CalendarCell[][];
-  /** 网页端还会返回这个字段：今日已签到时为 "finished" */
-  error?: string;
-  /** 连续签到天数（网页端字段，接口可能不返回） */
-  oldStep?: string | number;
-};
-
 function toText(value: unknown): string {
   if (typeof value === "string") return value.trim();
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
   return "";
-}
-
-/** `Jcoin:40 EXP:40` → { coin: "40", exp: "40" }（顺序/空格/全角冒号都容错） */
-export function parseReward(msg: string): { coin: string; exp: string } {
-  const coin = /J\s*coin\s*[:：]\s*(\d+)/i.exec(msg);
-  const exp = /EXP\s*[:：]\s*(\d+)/i.exec(msg);
-  return { coin: coin?.[1] ?? "", exp: exp?.[1] ?? "" };
-}
-
-/** 今日是否已签到：优先看日历里今天那一格，其次看 error === "finished"。 */
-export function isSignedToday(info: DailyInfo | undefined): boolean {
-  if (!info) return false;
-  const today = String(new Date().getDate()).padStart(2, "0");
-  const weeks = Array.isArray(info.record) ? info.record : [];
-  for (const week of weeks) {
-    if (!Array.isArray(week)) continue;
-    for (const cell of week) {
-      if (cell && String(cell.date) === today && cell.signed === true) return true;
-    }
-  }
-  return info.error === "finished";
 }
 
 function progressText(info: DailyInfo | undefined): string {
@@ -129,13 +87,7 @@ export default function DailyPage(props: {
     mutate,
   } = useSWR(
     canSignIn ? ["daily", userId] : null,
-    async ([, uid]) => {
-      const { invoke } = await import("@tauri-apps/api/core");
-      return retryAfterAuthRefresh(() => invoke<any>("api_daily", {
-        userId: uid,
-        cookies: loadSession()?.cookies ?? props.session.cookies,
-      }), props.onAuthExpired);
-    },
+    () => readDaily(userId, props.onAuthExpired),
     {
       revalidateOnFocus: false,
       shouldRetryOnError: (error) => !isAuthExpiredError(error),
@@ -144,9 +96,27 @@ export default function DailyPage(props: {
 
   const info: DailyInfo | undefined = useMemo(() => {
     if (!daily) return undefined;
-    return (daily.data ?? daily) as DailyInfo;
+    return daily;
   }, [daily]);
 
+  useEffect(()=>{
+    if (!canSignIn) return;
+    const today=()=>new Date().toDateString();
+    let last=today();
+    const refresh=()=>{
+      if (document.hidden) return;
+      last=today();
+      void mutate();
+    };
+    const timer=setInterval(()=>{ if(last!==today()) refresh() },30000);
+    document.addEventListener("visibilitychange",refresh);
+    window.addEventListener("online",refresh);
+    return ()=>{
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange",refresh);
+      window.removeEventListener("online",refresh);
+    };
+  },[canSignIn,mutate]);
   const signed = isSignedToday(info);
   const loading = isValidating && !daily;
   // 会话还不能签到时页面处于「等登录」状态，用同一套 loading 外观展示
@@ -163,69 +133,20 @@ export default function DailyPage(props: {
   }, [autoSign]);
 
   const checkIn = useCallback(async () => {
-    // 会话签不了到就先自动登录；登上了就让用户再点一次，
-    // 因为本次闭包里的 cookies / daily_id 还是旧的。
-    if (!canSignIn) {
-      setSigning(true);
-      setActionMessage("正在自动登录…");
-      const ok = (await ensureLoginRef.current?.()) ?? false;
-      setSigning(false);
-      setActionMessage(ok ? "" : "需要登录后才能签到，请先登录账号。");
-      if (ok) showToast({ ok: true, text: "已自动登录，请再次点击签到" });
-      return;
-    }
-    if (!userId) {
-      setActionMessage("未获取到用户 ID，请重新登录后再试。");
-      return;
-    }
+    if (!canSignIn || !userId || signing) return;
     setSigning(true);
     setActionMessage("");
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const dailyId = info?.daily_id != null ? String(info.daily_id) : "";
-      if (!dailyId) {
-        setActionMessage("签到信息里没有 daily_id，请先刷新再试。");
-        return;
-      }
-      const result = await invoke<any>("api_daily_check", {
-        userId,
-        dailyId,
-        cookies: loadSession()?.cookies ?? props.session.cookies,
-      });
-      const data = result?.data ?? result ?? {};
-      const message = toText(data?.msg) || toText(data?.message) || toText(result?.msg);
-      const parsed = parseReward(message);
-      const already =
-        /已\s*签\s*到|已經簽到|簽到過|已完成|今天已經簽到過了/.test(message) ||
-        (!parsed.coin && !parsed.exp && toText(data?.status) !== "ok" && !/成功/.test(message));
-
-      if (parsed.coin || parsed.exp) {
-        setReward({
-          coin: parsed.coin,
-          exp: parsed.exp,
-          text: message,
-          at: Date.now(),
-        });
-        showToast({
-          ok: true,
-          text: `签到成功${parsed.coin ? ` +${parsed.coin} 金币` : ""}${parsed.exp ? ` +${parsed.exp} 经验` : ""}`,
-        });
-      } else if (already) {
-        setActionMessage(message || "今天已经签过到了。");
-        showToast({ ok: true, text: "今天已经签过到了" });
-      } else {
-        setActionMessage(message || "签到失败：服务端没有返回奖励信息。");
-        showToast({ ok: false, text: `签到失败：${message || "未知原因"}` });
-      }
-      await mutate();
-    } catch (e) {
-      const msg = await actionErrorText(e, props.onAuthExpired);
-      setActionMessage(msg);
-      showToast({ ok: false, text: `签到失败：${msg}` });
-    } finally {
-      setSigning(false);
-    }
-  }, [info?.daily_id, mutate, props, showToast, userId, canSignIn]);
+      const result = await submitDaily(userId, props.onAuthExpired, true);
+      if (result.coin || result.exp) setReward({...result,text:result.message,at:Date.now()});
+      setActionMessage(result.message);
+      showToast({ok:true,text:result.already ? "今日已签到" : "签到成功"});
+    } catch (err) {
+      const reason = failureReason(err);
+      setActionMessage(reason);
+      showToast({ok:false,text:"签到未完成 · "+reason});
+    } finally { setSigning(false); }
+  }, [canSignIn, userId, signing, props.onAuthExpired, showToast]);
 
   const weeks = useMemo(() => {
     const raw = Array.isArray(info?.record) ? info!.record : [];
@@ -280,10 +201,10 @@ export default function DailyPage(props: {
             <Button
               className="h-9 rounded-pill bg-white px-4 text-[13px] font-medium text-zinc-900 hover:opacity-90 disabled:opacity-60"
               onClick={() => void checkIn()}
-              disabled={awaitingLogin || loading || signing}
+              disabled={awaitingLogin || loading || signing || signed}
               loading={signing}
             >
-              {signed ? "再签一次" : "立即签到"}
+              {signed ? "今日已签到" : "立即签到"}
             </Button>
           </div>
         </div>
@@ -437,7 +358,12 @@ export default function DailyPage(props: {
             type="checkbox"
             className="h-4 w-4 flex-none accent-zinc-900"
             checked={autoSign}
-            onChange={(e) => setAutoSign(e.currentTarget.checked)}
+            onChange={(e) => {
+              const enabled = e.currentTarget.checked;
+              localStorage.setItem(AUTO_SIGN_KEY, enabled ? "1" : "0");
+              setAutoSign(enabled);
+              window.dispatchEvent(new Event("jm:auto-sign"));
+            }}
           />
         </label>
       </div>

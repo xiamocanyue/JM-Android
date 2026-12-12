@@ -13,7 +13,7 @@ import {
 
 import type { LoginResult, Session } from "../auth/session";
 import { saveSession } from "../auth/session";
-import { decodeUtf8Base64, encodeUtf8Base64 } from "../utils/utf8Base64";
+import { savedPassword, storePassword } from "../auth/secrets";
 
 type TabKey = "login" | "register" | "verify" | "proxy";
 
@@ -114,10 +114,9 @@ function LoginTab(props: { onLoggedIn: (session: Session) => void }) {
     try {
       const v = localStorage.getItem("jm_save_password");
       if (v === "0") return false;
-      if (v === "1") return true;
-      return true;
+      return v === "1";
     } catch {
-      return true;
+      return false;
     }
   });
 
@@ -132,9 +131,7 @@ function LoginTab(props: { onLoggedIn: (session: Session) => void }) {
   const [loginPassword, setLoginPassword] = useState(() => {
     try {
       if (localStorage.getItem("jm_save_password") === "0") return "";
-      const v = localStorage.getItem("jm_login_password_b64");
-      if (!v) return "";
-      return decodeUtf8Base64(v);
+      return savedPassword();
     } catch {
       return "";
     }
@@ -145,10 +142,9 @@ function LoginTab(props: { onLoggedIn: (session: Session) => void }) {
     try {
       const v = localStorage.getItem("jm_auto_login");
       if (v === "0") return false;
-      if (v === "1") return true;
-      return true;
+      return v === "1";
     } catch {
-      return true;
+      return false;
     }
   });
   const [loginFeedback, setLoginFeedback] = useState<{
@@ -206,13 +202,12 @@ function LoginTab(props: { onLoggedIn: (session: Session) => void }) {
         localStorage.setItem("jm_login_username", username);
         localStorage.setItem("jm_save_password", savePassword ? "1" : "0");
         localStorage.setItem("jm_auto_login", autoLogin && savePassword ? "1" : "0");
-        if (savePassword) {
-          localStorage.setItem("jm_login_password_b64", encodeUtf8Base64(loginPassword));
-        } else {
-          localStorage.removeItem("jm_login_password_b64");
-        }
+        storePassword(savePassword ? loginPassword : "");
       } catch {
-        // ignore persistence errors
+        // Never pair a previously stored password with a new username.
+        storePassword("");
+        try { localStorage.setItem("jm_auto_login","0"); } catch { /* storage unavailable */ }
+        setAutoLogin(false);
       }
 
       const session: Session = { ...result, savedAt: Date.now() };
@@ -319,7 +314,7 @@ function LoginTab(props: { onLoggedIn: (session: Session) => void }) {
               setSavePassword(next);
               try {
                 localStorage.setItem("jm_save_password", next ? "1" : "0");
-                if (!next) localStorage.removeItem("jm_login_password_b64");
+                if (!next) storePassword("");
                 if (!next) {
                   setAutoLogin(false);
                   localStorage.setItem("jm_auto_login", "0");

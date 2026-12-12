@@ -1,5 +1,13 @@
 package com.aa.jm
 
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
@@ -48,6 +56,10 @@ import java.io.File
  */
 class MainActivity : TauriActivity() {
   private var webViewRef: WebView? = null
+  private var openBackup: ActivityResultLauncher<Array<String>>? = null
+  private var saveBackup: ActivityResultLauncher<String>? = null
+  private var backupFile: File? = null
+  private val fileWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
   private var pickDirLauncher: ActivityResultLauncher<Uri?>? = null
 
   /** Set from JS while a page wants to answer the back gesture itself. */
@@ -81,6 +93,42 @@ class MainActivity : TauriActivity() {
         }
       },
     )
+
+    openBackup = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri == null) finishFile(null) else fileWorker.execute {
+        val temp = File(cacheDir, "jm-import.zip")
+        try {
+          contentResolver.openInputStream(uri)?.use { input ->
+            temp.outputStream().use { output ->
+              val buffer = ByteArray(65536)
+              var total = 0L
+              while (true) {
+                val count = input.read(buffer)
+                if (count == -1) break
+                total += count
+                require(total <= 256L * 1024 * 1024) { "备份文件超过 256 MB" }
+                output.write(buffer, 0, count)
+              }
+            }
+          } ?: error("无法读取备份")
+          finishFile(temp.absolutePath)
+        } catch (e: Exception) { temp.delete(); finishFile(null, e.toString()) }
+      }
+    }
+    saveBackup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+      val file = backupFile
+      backupFile = null
+      if (uri == null || file == null) { file?.delete(); finishFile(null) }
+      else fileWorker.execute {
+        try {
+          contentResolver.openOutputStream(uri, "wt")?.use { out ->
+            file.inputStream().use { it.copyTo(out) }
+          } ?: error("无法写入备份")
+          finishFile("ok")
+        } catch (e: Exception) { finishFile(null, e.toString()) }
+        finally { file.delete() }
+      }
+    }
 
     pickDirLauncher =
       registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -133,6 +181,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    fileWorker.shutdown()
     webViewRef = null
     super.onDestroy()
   }
@@ -144,7 +193,77 @@ class MainActivity : TauriActivity() {
     view.post { view.evaluateJavascript(script, null) }
   }
 
+  private fun finishFile(value: String?, reason: String = "") {
+    val result = if (value == null) "null" else org.json.JSONObject.quote(value)
+    val message = org.json.JSONObject.quote(reason)
+    notifyJs("window.__jmFileDone?.($result, $message)")
+  }
+
   inner class ShellBridge {
+    @JavascriptInterface
+    fun pickBackup(path: String) {
+      runOnUiThread {
+        try {
+          if (path.isBlank()) {
+            openBackup?.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+          } else {
+            val file = File(path).canonicalFile
+            require(file.isFile && file.parentFile?.name == "data" && file.name.matches(Regex("read-progress-export-[0-9]+[.]zip")))
+            backupFile = file
+            saveBackup?.launch(file.name)
+          }
+        } catch (e: Exception) { finishFile(null, e.toString()) }
+      }
+    }
+
+    @JavascriptInterface
+    fun releaseImport() { File(cacheDir, "jm-import.zip").delete() }
+
+    @JavascriptInterface
+    fun setReadingOrientation(lock: Boolean) {
+      runOnUiThread {
+        requestedOrientation = if (lock) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
+          else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      }
+    }
+
+    @JavascriptInterface
+    fun batteryPercent(): Int = getSystemService(android.os.BatteryManager::class.java)
+      ?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+
+    @JavascriptInterface
+    fun copyExport(relativePath: String, sourcePath: String) {
+      fileWorker.execute { finishFile("ok", copyToTree(relativePath, sourcePath)) }
+    }
+
+    @Synchronized
+    private fun sessionKey(): SecretKey {
+      val alias = "jm-session-v1"
+      val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+      val key = store.getKey(alias, null) as? SecretKey
+      if (key != null) return key
+      val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+      generator.init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+      return generator.generateKey()
+    }
+
+    @JavascriptInterface
+    fun seal(value: String): String = try {
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, sessionKey())
+      Base64.encodeToString(cipher.iv + cipher.doFinal(value.toByteArray()), Base64.NO_WRAP)
+    } catch (_: Exception) { "" }
+
+    @JavascriptInterface
+    fun unseal(value: String): String = try {
+      val bytes = Base64.decode(value, Base64.NO_WRAP)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, sessionKey(), GCMParameterSpec(128, bytes, 0, 12))
+      String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
+    } catch (_: Exception) { "" }
+
     // ---- Theme -----------------------------------------------------------
 
     @JavascriptInterface
@@ -271,13 +390,12 @@ class MainActivity : TauriActivity() {
      * (e.g. `漫画名/001-第一话/0001.jpg`), creating directories as needed.
      * Returns an empty string on success, otherwise an error message.
      */
-    @JavascriptInterface
-    fun copyToTree(relativePath: String, sourcePath: String): String {
+    private fun copyToTree(relativePath: String, sourcePath: String): String {
       val uriString = prefs().getString(PREF_TREE_URI, null) ?: return "未选择导出目录"
       val parts = relativePath.split('/').filter { it.isNotBlank() }
-      if (parts.isEmpty()) return "路径无效"
+      if (parts.isEmpty() || parts.any { it == "." || it == ".." }) return "路径无效"
       val source = File(sourcePath)
-      if (!source.isFile) return "源文件不存在"
+      if (!source.isFile || !source.absolutePath.contains("/jmcomic-cache/export-staging/")) return "源文件不存在"
 
       return try {
         val tree = DocumentFile.fromTreeUri(this@MainActivity, Uri.parse(uriString))
@@ -289,13 +407,17 @@ class MainActivity : TauriActivity() {
             ?: return "创建目录失败：$name"
         }
         val fileName = parts.last()
-        // Overwrite a previous export of the same file.
-        dir.findFile(fileName)?.delete()
+        // Let the document provider allocate a distinct name on collision.
         val target = dir.createFile(mimeOf(fileName), fileName)
           ?: return "创建文件失败：$fileName"
-        contentResolver.openOutputStream(target.uri)?.use { output ->
-          source.inputStream().use { input -> input.copyTo(output, 64 * 1024) }
-        } ?: return "无法写入：$fileName"
+        try {
+          contentResolver.openOutputStream(target.uri)?.use { output ->
+            source.inputStream().use { input -> input.copyTo(output, 64 * 1024) }
+          } ?: error("无法写入：$fileName")
+        } catch (e: Exception) {
+          target.delete()
+          throw e
+        }
         ""
       } catch (e: Exception) {
         Log.w(TAG, "copyToTree failed: $e")

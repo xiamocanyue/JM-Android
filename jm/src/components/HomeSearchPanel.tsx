@@ -1,3 +1,4 @@
+import { accountKey } from "../reading/account";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Heart, Loader2, Search } from "lucide-react";
@@ -99,7 +100,7 @@ function saveBatchSize(size: number) {
 }
 
 function loadHistory(): string[] {
-  const arr = readJsonStorage<unknown>(HISTORY_KEY);
+  const arr = readJsonStorage<unknown>(accountKey(HISTORY_KEY));
   if (!Array.isArray(arr)) return [];
   const seen = new Set<string>();
   const history: string[] = [];
@@ -136,7 +137,7 @@ function emptyState(sort = loadSort()): SearchState {
  * Last search session, kept in memory for instant restores and mirrored to
  * localStorage so it also survives a cold start.
  */
-let memoryState: SearchState | null = null;
+
 
 function normalizeState(value: unknown): SearchState | null {
   if (!value || typeof value !== "object") return null;
@@ -166,19 +167,18 @@ function normalizeState(value: unknown): SearchState | null {
 }
 
 function loadState(): SearchState | null {
-  if (memoryState) return memoryState;
-  const raw = readJsonStorage<unknown>(STATE_KEY);
-  memoryState = normalizeState(raw);
-  return memoryState;
+
+  const raw = readJsonStorage<unknown>(accountKey(STATE_KEY));
+  return normalizeState(raw);
 }
 
 function saveState(state: SearchState) {
-  memoryState = state;
+
   if (!state.query) {
-    removeStorage(STATE_KEY);
+    removeStorage(accountKey(STATE_KEY));
     return;
   }
-  writeJsonStorage(STATE_KEY, { ...state, items: state.items.slice(0, MAX_CACHED_ITEMS) });
+  writeJsonStorage(accountKey(STATE_KEY), { ...state, items: state.items.slice(0, MAX_CACHED_ITEMS) });
 }
 
 export type OpenHomeComic = (aid: string, options?: { fromPath: string; replace: boolean }) => void;
@@ -444,8 +444,8 @@ export default function HomeSearchPanel(props: {
   const updateHistory = useCallback((next: string[]) => {
     historyRef.current = next;
     setHistory(next);
-    if (next.length) writeJsonStorage(HISTORY_KEY, next);
-    else removeStorage(HISTORY_KEY);
+    if (next.length) writeJsonStorage(accountKey(HISTORY_KEY), next);
+    else removeStorage(accountKey(HISTORY_KEY));
   }, []);
 
   const recordQuery = useCallback((q: string) => {

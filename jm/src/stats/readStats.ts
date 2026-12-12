@@ -1,3 +1,4 @@
+import { accountKey } from "../reading/account";
 /**
  * 阅读统计：本地活动日志 + 聚合。
  *
@@ -69,7 +70,7 @@ function emptyDay(at: number): DayStat {
 }
 
 function load(): Store {
-  const parsed = readJsonStorage<unknown>(KEY);
+  const parsed = readJsonStorage<unknown>(accountKey(KEY));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
   const store: Store = {};
   for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
@@ -89,11 +90,11 @@ function load(): Store {
 }
 
 function save(store: Store): void {
-  writeJsonStorage(KEY, store);
+  writeJsonStorage(accountKey(KEY), store);
 }
 
 function loadSeen(): Seen {
-  const parsed = readJsonStorage<unknown>(SEEN_KEY);
+  const parsed = readJsonStorage<unknown>(accountKey(SEEN_KEY));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
   const out: Seen = {};
   for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
@@ -177,7 +178,7 @@ export function markOpened(aid: string, chapterId: string, now: Date = new Date(
 
   seen[chapterTag] = "1";
   seen[comicTag] = "1";
-  writeJsonStorage(SEEN_KEY, pruneSeen(seen));
+  writeJsonStorage(accountKey(SEEN_KEY), pruneSeen(seen));
 }
 
 /** 供 UI 读取：按天升序返回。 */
@@ -264,8 +265,8 @@ export function summarize(
 
 /** 清空统计（设置页的「清除阅读统计」用）。 */
 export function clearReadStats(): void {
-  writeJsonStorage(KEY, {});
-  writeJsonStorage(SEEN_KEY, {});
+  writeJsonStorage(accountKey(KEY), {});
+  writeJsonStorage(accountKey(SEEN_KEY), {});
 }
 
 /**

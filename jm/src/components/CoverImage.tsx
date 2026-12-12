@@ -12,7 +12,7 @@ type CoverImageProps = {
 };
 
 type CoverListener = (url: string | null) => void;
-type CoverRequest = { source: string; listeners: Set<CoverListener> };
+type CoverRequest = { source: string; listeners: Map<CoverListener, HTMLElement | null> };
 
 const MAX_COVER_REQUESTS = 6;
 const MAX_COVER_URLS = 192;
@@ -27,8 +27,42 @@ function immediateCover(source: string): string | null {
   return coverCache.get(source) ?? (/^https?:\/\//i.test(source) ? null : source);
 }
 
+// Re-evaluate queued covers when a slot frees up. A quick scroll can turn a
+// prefetch into the next visible cover before its original turn.
+function onScreen(node: HTMLElement | null) {
+  if (!node?.isConnected) return false;
+  const rect = node.getBoundingClientRect();
+  return rect.top < innerHeight && rect.bottom > 0 && rect.left < innerWidth && rect.right > 0;
+}
+
+let viewportFrame = 0;
+function viewportChanged() {
+  if (!coverQueue.size || viewportFrame || activeCoverRequests >= MAX_COVER_REQUESTS) return;
+  viewportFrame = requestAnimationFrame(() => {
+    viewportFrame = 0;
+    drainCoverQueue();
+  });
+}
+window.addEventListener("scroll", viewportChanged, { capture: true, passive: true });
+window.addEventListener("resize", viewportChanged);
+
+let scheduled = false;
+function scheduleCovers() {
+  if (scheduled) return;
+  scheduled = true;
+  queueMicrotask(() => {
+    scheduled = false;
+    drainCoverQueue();
+  });
+}
+
 function drainCoverQueue() {
-  for (const request of coverQueue) {
+  const queue = [...coverQueue];
+  const visible = queue.filter(task=>[...task.listeners.values()].some(onScreen));
+  const priority = new Set(visible);
+  for (const request of [...visible,...queue.filter(task=>!priority.has(task))]) {
+    // Leave two slots for covers entering the viewport.
+    if (!priority.has(request) && activeCoverRequests >= MAX_COVER_REQUESTS-2) break;
     if (activeCoverRequests >= MAX_COVER_REQUESTS) break;
     coverQueue.delete(request);
     activeCoverRequests += 1;
@@ -49,23 +83,23 @@ function drainCoverQueue() {
       } finally {
         coverRequests.delete(request.source);
         activeCoverRequests -= 1;
-        request.listeners.forEach((listener) => listener(url));
-        drainCoverQueue();
+        request.listeners.forEach((_,listener) => listener(url));
+        scheduleCovers();
       }
     })();
   }
 }
 
-function requestCover(source: string, listener: CoverListener) {
+function requestCover(source: string, node: HTMLElement | null, listener: CoverListener) {
   let request = coverRequests.get(source);
   if (!request) {
-    request = { source, listeners: new Set() };
+    request = { source, listeners: new Map() };
     coverRequests.set(source, request);
     coverQueue.add(request);
   }
   const task = request;
-  task.listeners.add(listener);
-  drainCoverQueue();
+  task.listeners.set(listener,node);
+  scheduleCovers();
 
   return () => {
     task.listeners.delete(listener);
@@ -126,7 +160,7 @@ function Cover(props: { source: string; alt?: string; className?: string }) {
         setUrl(immediate);
         return;
       }
-      unsubscribe = requestCover(source, (result) => {
+      unsubscribe = requestCover(source, placeholderRef.current, (result) => {
         if (result) setUrl(result);
         else setAttempt(attempt + 1);
       });
@@ -149,6 +183,8 @@ function Cover(props: { source: string; alt?: string; className?: string }) {
         ref={placeholderRef}
         className={`${className} flex items-center justify-center bg-zinc-100 text-zinc-400 ${loading ? "animate-pulse" : ""}`}
         role="img"
+        onClick={failed ? e=>{ e.stopPropagation(); setAttempt(0); setNearViewport(true); } : undefined}
+        title={failed ? "点击重试封面" : undefined}
         aria-label={alt ? `${alt} ${label}` : label}
       >
         {failed || !source ? <ImageOff className="h-5 w-5" aria-hidden="true" /> : null}

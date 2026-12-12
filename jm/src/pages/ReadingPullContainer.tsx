@@ -466,6 +466,7 @@ export default function ReadingPullContainer(props: {
   onRefresh: () => Promise<void>;
   canPullUp: boolean;
   onPullUp: () => void;
+  onSwipe?: (step:number) => void;
   onRootClick?: (e: MouseEvent<HTMLDivElement>) => void;
   resetKey: string | number;
   rootRef?: Ref<HTMLDivElement>;
@@ -487,6 +488,7 @@ export default function ReadingPullContainer(props: {
   const lastPullUpDistanceRef = useRef(0);
   const zoom = useReadingZoom(rootElRef, props.zoomResetRef, props.resetKey);
   const zoomed = zoom.scale > ZOOM_THRESHOLD;
+  const swipe = useRef<{x:number;y:number}|null>(null);
 
   useEffect(() => {
     if (!pullingUp) {
@@ -678,6 +680,21 @@ export default function ReadingPullContainer(props: {
   return (
     <div
       ref={setRootRef}
+      onTouchStart={e=>{
+        const target = e.target;
+        const t = e.touches[0];
+        swipe.current = props.onSwipe && !zoomed && e.touches.length === 1 && target instanceof Element &&
+          !!target.closest("[data-reading-image-layer]") ? {x:t.clientX,y:t.clientY} : null;
+      }}
+      onTouchCancel={()=>{swipe.current=null;}}
+      onTouchEnd={e=>{
+        const start = swipe.current;
+        swipe.current = null;
+        const t = e.changedTouches[0];
+        if (!start || !t || e.touches.length || zoomed) return;
+        const dx = t.clientX-start.x;
+        if (Math.abs(dx) > 55 && Math.abs(dx) > 2*Math.abs(t.clientY-start.y)) props.onSwipe?.(dx<0?1:-1);
+      }}
       className={`jm-reading-viewport ${props.className ?? ""}`}
       onClick={(e) => {
         if (pulling || refreshing || pullDistance > 0 || pullingUp || pullUpDistance > 0) return;

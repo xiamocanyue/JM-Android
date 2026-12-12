@@ -112,12 +112,25 @@ export function subscribeFavoriteIds(uid: string, listener: () => void): () => v
   };
 }
 
-export function recordFavoriteIds(uid: string, aids: Iterable<string>): void {
+export function favoriteRequestStamp(uid: string) {
+  entriesFor(uid);
+  return lastChange;
+}
+
+export function reconcileFavorite(uid: string, aids: Iterable<string>, value: boolean, stamp: number) {
+  const entries = entriesFor(uid);
+  const ids = [...new Set([...aids].map(normalizeFavoriteAid).filter(Boolean))];
+  if (ids.some(id => (entries.get(id)?.changedAt ?? 0) > stamp)) return;
+  for (const aid of ids) entries.set(aid, { favorited: value });
+  save(uid, entries);
+}
+
+export function recordFavoriteIds(uid: string, aids: Iterable<string>, stamp?: number): void {
   const entries = entriesFor(uid);
   let changed = false;
   for (const value of aids) {
     const aid = normalizeFavoriteAid(value);
-    if (!aid || entries.get(aid)?.changedAt !== undefined) continue;
+    if (!aid || (entries.get(aid)?.changedAt ?? -1) > (stamp ?? -1)) continue;
     // Reinsert learned IDs in observation order so trimming removes the oldest.
     entries.delete(aid);
     entries.set(aid, { favorited: true });

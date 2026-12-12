@@ -1,3 +1,4 @@
+import { protect, reveal } from "./secrets";
 import { readStorage, removeStorage, writeStorage } from "../utils/storage";
 
 export type ApiUserInfo = {
@@ -45,15 +46,21 @@ export function isAccountSession(value: unknown): value is Session {
   if (!isUsableSession(value)) return false;
   const uid = String(value.user.uid ?? "").trim();
   if (!uid || uid === "guest") return false;
-  return Object.keys(value.cookies).length > 0;
+  return Object.values(value.cookies).some(token=>typeof token==="string" && token.trim().length>0);
 }
 
+let memory: Session | null = null;
+let decoded: {raw:string; session:Session} | null = null;
 export function loadSession(): Session | null {
   try {
+    if (memory) return memory;
     const raw = readStorage(SESSION_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as unknown;
+    if (decoded?.raw===raw) return decoded.session;
+    const parsed = JSON.parse(reveal(raw)) as unknown;
     if (!isUsableSession(parsed)) return null;
+    if (raw.startsWith("vault:")) decoded = {raw,session:parsed};
+    if (!raw.startsWith("vault:") && "JMShell" in window) saveSession(parsed);
     return parsed;
   } catch {
     return null;
@@ -62,13 +69,22 @@ export function loadSession(): Session | null {
 
 export function saveSession(session: Session): void {
   try {
-    writeStorage(SESSION_KEY, JSON.stringify(session));
+    decoded = null;
+    memory = session;
+    const raw = protect(JSON.stringify(session));
+    if (writeStorage(SESSION_KEY, raw)) {
+      memory = null;
+      if (raw.startsWith("vault:")) decoded = {raw,session};
+    }
+    else removeStorage(SESSION_KEY);
   } catch {
-    // ignore persistence errors
+    removeStorage(SESSION_KEY);
   }
 }
 
 export function clearSession(): void {
+  decoded = null;
+  memory = null;
   removeStorage(SESSION_KEY);
 }
 

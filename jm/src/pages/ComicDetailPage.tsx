@@ -1,3 +1,4 @@
+import { markRead } from "../follow/Updates";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import useSWR from "swr";
@@ -5,8 +6,8 @@ import { ArrowLeft, Download, FolderDown, Loader2, MoreHorizontal, X } from "luc
 
 import { isAccountSession, loadSession, type Session } from "../auth/session";
 import { actionErrorText, isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
-import { refreshCachedAlbums } from "../cache/cachedAlbums";
-import { isKnownFavorite, normalizeFavoriteAid, parseFavoriteFlag, recordFavoriteIds, setFavoriteId, subscribeFavoriteIds } from "../cache/favoriteIds";
+import { enqueue, useDownloads } from "../cache/DownloadQueue";
+import { favoriteRequestStamp, reconcileFavorite, isKnownFavorite, normalizeFavoriteAid, parseFavoriteFlag, recordFavoriteIds, setFavoriteId, subscribeFavoriteIds } from "../cache/favoriteIds";
 import Button from "../components/Button";
 import { useToast } from "../components/Toast";
 import { getImgBase } from "../config/endpoints";
@@ -260,8 +261,6 @@ export default function ComicDetailPage(props: {
   const [progress, setProgress] = useState<ReadProgress | null>(() => getReadProgress("jm", props.aid));
   const [comicPageCount, setComicPageCount] = useState<number | null>(null);
   const [comicPageLoading, setComicPageLoading] = useState(false);
-  const [cacheDownloading, setCacheDownloading] = useState(false);
-  const [cacheProgress, setCacheProgress] = useState<{ done: number; total: number; failed: number } | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const moreButtonRef = useRef<HTMLButtonElement>(null);
@@ -300,10 +299,15 @@ export default function ComicDetailPage(props: {
   } = useSWR(
     ["album", props.aid, uid],
     async () => {
+      const stamp = favoriteRequestStamp(uid);
       const result = await retryAfterAuthRefresh(
         () => createDetailAdapter({ cookies: loadSession()?.cookies ?? cookiesRef.current }).loadAlbum({ aid: props.aid }),
         props.onAuthExpired,
       );
+      const flag = parseFavoriteFlag(result.album.is_favorite);
+      if (!result.fromCache && flag !== null) {
+        reconcileFavorite(uid, createReadingWork(result.album, props.aid).aliases, flag, stamp);
+      }
       setUsingOfflineAlbum(result.fromCache);
       return result.album;
     },
@@ -318,6 +322,7 @@ export default function ComicDetailPage(props: {
     [album, props.aid],
   );
   const rootAid = readingWork.workId || props.aid;
+  useEffect(() => { if (album) markRead(uid, props.aid); }, [uid, props.aid, album]);
   const favoriteAids = useMemo(
     () => [props.aid, rootAid, ...readingWork.aliases].map(normalizeFavoriteAid).filter(Boolean),
     [props.aid, readingWork.aliases, rootAid],
@@ -414,6 +419,7 @@ export default function ComicDetailPage(props: {
     setFavFoldersError("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
+      const stamp = favoriteRequestStamp(uid);
       const data = await retryAfterAuthRefresh(() => invoke<any>("api_favorites", {
         page: "1",
         sort: "mr",
@@ -421,7 +427,7 @@ export default function ComicDetailPage(props: {
         cookies: loadSession()?.cookies ?? cookiesRef.current,
       }), props.onAuthExpired);
       const { items, folders } = parseAlbumPage(data, "收藏");
-      recordFavoriteIds(uid, items.map((item) => item.aid));
+      recordFavoriteIds(uid, items.map((item) => item.aid), stamp);
       setFavFolders(folders ?? []);
     } catch (e) {
       setFavFoldersError(requestErrorText(e));
@@ -496,9 +502,9 @@ export default function ComicDetailPage(props: {
       void (async () => {
         try {
           const { invoke } = await import("@tauri-apps/api/core");
-          await invoke("api_read_progress_upsert", { entry: result.progress });
+          await invoke("api_read_progress_upsert", { uid, entry: result.progress });
           await Promise.all(
-            result.removedAids.map((aid) => invoke("api_read_progress_clear", { aid })),
+            result.removedAids.map((aid) => invoke("api_read_progress_clear", { uid, aid })),
           );
         } catch {
           // ignore native progress migration failures
@@ -507,7 +513,7 @@ export default function ComicDetailPage(props: {
     } catch {
       // ignore unavailable localStorage
     }
-  }, [album, coverUrl, readingWork.aliases, rootAid]);
+  }, [album, coverUrl, readingWork.aliases, rootAid, uid]);
 
   useEffect(() => {
     let cancelled = false;
@@ -566,7 +572,7 @@ export default function ComicDetailPage(props: {
         try {
           const { invoke } = await import("@tauri-apps/api/core");
           await Promise.all(
-            readingWork.aliases.map((aid) => invoke("api_read_progress_clear", { aid })),
+            readingWork.aliases.map((aid) => invoke("api_read_progress_clear", { uid, aid })),
           );
         } catch {
           // ignore
@@ -576,7 +582,7 @@ export default function ComicDetailPage(props: {
     } catch {
       showToast({ ok: false, text: "清除失败（localStorage不可用）" });
     }
-  }, [readingWork.aliases, showToast]);
+  }, [readingWork.aliases, showToast, uid]);
 
   const updateFavorite = useCallback((favorited: boolean) => {
     setFavoriteId(uid, rootAid, favorited, favoriteAids);
@@ -599,7 +605,7 @@ export default function ComicDetailPage(props: {
    */
   const saveToFavoriteFolder = useCallback(
     async (folderId: string, folderName: string) => {
-      if (!album || favoriteActionRef.current) return;
+      if (!album || favoriteActionRef.current || isValidating || usingOfflineAlbum) return;
       const wasFavorite = isFavorite;
       if (folderId === "0" && wasFavorite) {
         setFavSheetOpen(false);
@@ -677,30 +683,14 @@ export default function ComicDetailPage(props: {
     }
   }, [loadFavoriteFolders, newFavFolderName, props.onAuthExpired, props.session.cookies, showToast]);
 
-  const cacheAll = useCallback(async () => {
-    if (!album || chapters.length === 0) return;
-    setCacheDownloading(true);
-    setCacheProgress({ done: 0, total: 0, failed: 0 });
-    try {
-      // Downloading is the adapter's job: it decrypts each page while storing it.
-      const result = await adapter.cacheAll({
-        aid: rootAid,
-        series: chapters,
-        onProgress: (next) => setCacheProgress(next),
-      });
-      await adapter.refreshCacheIndex();
-      void refreshCachedAlbums();
-      showToast({
-        ok: result.failed === 0,
-        text: result.failed === 0 ? "缓存下载完成" : `缓存完成，失败 ${result.failed} 张`,
-      });
-    } catch (e) {
-      const msg = await actionErrorText(e, props.onAuthExpired);
-      showToast({ ok: false, text: `缓存失败：${msg}` });
-    } finally {
-      setCacheDownloading(false);
-    }
-  }, [album, chapters, coverUrl, props.onAuthExpired, props.session.cookies, rootAid, showToast]);
+  const cacheProgress = useDownloads(uid).find(item => item.aid === rootAid);
+  const cacheDownloading = cacheProgress?.state === "下载中" || cacheProgress?.state === "排队中";
+  function cacheAll() {
+    if (!album || !chapters.length) return;
+    enqueue(uid, rootAid, album, chapters.map(item => String(item.id)));
+    setMoreMenuOpen(false);
+    showToast({ ok: true, text: "已加入下载任务，可在「我的 → 下载管理」管理" });
+  }
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -796,9 +786,11 @@ export default function ComicDetailPage(props: {
 
   const cancelExport = useCallback(async () => {
     if (!exportKeyRef.current) return;
+    const key = exportKeyRef.current;
+    exportKeyRef.current = "";
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("api_read_cancel", { readKey: exportKeyRef.current });
+      await invoke("api_read_cancel", { readKey: key });
     } catch {
       // ignore
     }
@@ -848,7 +840,8 @@ export default function ComicDetailPage(props: {
           : [];
         let copied = 0;
         for (const file of files) {
-          const failure = copyIntoTree(file.rel, file.path);
+          if (exportKeyRef.current !== key) throw Error("cancelled");
+          const failure = await copyIntoTree(file.rel, file.path);
           if (failure) throw new Error(failure);
           copied += 1;
           setExportProgress({
@@ -885,6 +878,10 @@ export default function ComicDetailPage(props: {
         showToast({ ok: false, text: `导出失败：${msg}` });
       }
     } finally {
+      if (exportMode === "custom") {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("api_export_release", { exportKey: key }).catch(() => {});
+      }
       exportKeyRef.current = "";
       setExportBusy(false);
     }
@@ -1039,7 +1036,7 @@ export default function ComicDetailPage(props: {
             </div>
             <Button
               className="h-9 shrink-0 whitespace-nowrap rounded-pill border border-zinc-300 px-3 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-60"
-              disabled={!album || (toggleBusy && !adapter.capabilities.favoriteFolders)}
+              disabled={!album || usingOfflineAlbum || isValidating || (toggleBusy && !adapter.capabilities.favoriteFolders)}
               onClick={() => {
                 // Sources with folder-style collections open the sheet; the
                 // rest add straight to their single collection.

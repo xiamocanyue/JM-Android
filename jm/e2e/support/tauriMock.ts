@@ -67,6 +67,7 @@ type MockOptions = {
   albumSeriesId?: string;
   albumSeries?: MockAlbumChapter[];
   chapterImages?: Record<string, string[]>;
+  nativeProgress?: Record<string, unknown>[];
   readProgress?: Record<string, { updatedAt: number; chapterId?: string; pageIndex?: number }>;
   appVersion?: string;
   updateCheckInfo?: {
@@ -155,6 +156,7 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
           ? "request failed: error sending request for url (https://example.invalid/login) [connect timeout]"
           : "login failed (mock)";
 
+    const onDisk = new Set<string>();
     const defaultSession = {
       user: {
         uid: "10001",
@@ -349,7 +351,7 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
           }
           const items = Array.isArray(categorySearchItemsBySlug[category])
             ? categorySearchItemsBySlug[category]
-            : [];
+            : category === "0" ? payload.latestItems ?? [] : [];
           const page = Math.max(1, Number(args?.page ?? 1) || 1);
           const perPage =
             typeof payload.categoryPageSize === "number" && payload.categoryPageSize > 0
@@ -545,6 +547,7 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
             updatedAt: Date.now(),
           };
         }
+        case "api_read_progress_list": return payload.nativeProgress ?? [];
         case "api_album": {
           const aid = String(args?.id ?? "0");
           const albumId = typeof payload.albumId === "string" ? payload.albumId : aid;
@@ -588,12 +591,15 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
           const pictureNames = Array.isArray(args?.pictureNames) ? args.pictureNames : [];
           return pictureNames.map(() => 0);
         }
+        case "api_read_cache_verify": return args.pages.map((p:any) => onDisk.has(p.url) ? 512 : 0);
         case "api_image_descramble_file": {
+          onDisk.add(args.url);
           return "/tmp/mock-reader-image.jpg";
         }
         case "api_read_offline_cache_upsert_album":
         case "api_read_offline_cache_upsert_chapter":
         case "api_read_progress_upsert":
+        case "api_read_progress_replace":
         case "api_read_progress_clear":
         case "api_read_cancel":
         case "api_session_clear":

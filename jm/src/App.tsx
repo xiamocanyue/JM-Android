@@ -1,3 +1,7 @@
+import { pauseDownloads } from "./cache/DownloadQueue";
+import { checkIn, completed, dayKey, failureReason, readDaily, recordEvent } from "./auth/daily";
+import { clearHomeFeeds } from "./cache/homeFeed";
+import { initializeProgress } from "./reading/progress";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   HashRouter,
@@ -26,7 +30,7 @@ import {
 import type { ChapterNavItem, ReadingSource, ReadingTarget, ReadingWork } from "./reading/navigation";
 import { clearFavoriteRecommendationProfile } from "./recommend/favoriteRecommend";
 import { readStorage, writeStorage } from "./utils/storage";
-import { decodeUtf8Base64 } from "./utils/utf8Base64";
+import { savedPassword } from "./auth/secrets";
 
 const ComicDetailPage = lazy(() => import("./pages/ComicDetailPage"));
 const ReadingPage = lazy(() => import("./pages/ReadingPage"));
@@ -73,26 +77,6 @@ function buildReadingPath(aid: string, chapterId: string, chapterTitle?: string)
   return qs ? `/reading/${aid}/${chapterId}?${qs}` : `/reading/${aid}/${chapterId}`;
 }
 
-function isSignedToday(record: unknown): boolean {
-  const today = new Date().getDate();
-  if (!Array.isArray(record)) return false;
-  for (const row of record) {
-    if (!Array.isArray(row)) continue;
-    for (const item of row) {
-      const date = Number((item as { date?: unknown }).date);
-      const signed = Boolean((item as { signed?: unknown }).signed);
-      if (!Number.isNaN(date) && date === today) return signed;
-    }
-  }
-  return false;
-}
-
-function extractDailyId(data: any): string {
-  const raw = data?.daily_id ?? data?.dailyId ?? data?.dailyID ?? data?.dailyId;
-  if (raw == null) return "";
-  return String(raw);
-}
-
 function normalizeHomeSub(value?: string): HomeSub {
   switch (value) {
     case "favorites":
@@ -117,7 +101,7 @@ function homeTitle(sub: HomeSub) {
     case "following":
       return "作者关注";
     case "cached":
-      return "已缓存";
+      return "下载管理";
     case "daily":
       return "签到";
     case "heatmap":
@@ -133,9 +117,9 @@ function homeTitle(sub: HomeSub) {
   }
 }
 
-const MAX_SILENT_LOGIN = 2;
+const MAX_SILENT_LOGIN = 3;
 const SILENT_LOGIN_COOLDOWN_MS = 30_000;
-const SILENT_LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const SILENT_LOGIN_WINDOW_MS = 2 * 60 * 1000;
 const AUTH_EXPIRED_TOAST_INTERVAL_MS = 15_000;
 /**
  * 单次自动登录的等待上限。
@@ -555,7 +539,24 @@ function AppRoutes() {
   sessionRef.current = session;
   const navigate = useNavigate();
   const { showToast } = useToast();
-  const autoSignRef = useRef<string | null>(null);
+  const uid = session ? String(session.user.uid ?? "guest").trim() || "guest" : "";
+  const {pathname} = useLocation();
+  const [selectedUid, setSelectedUid] = useState("");
+  const [readyUid, setReadyUid] = useState("");
+  useEffect(() => {
+    let disposed = false;
+    setReadyUid("");
+    if (!uid) { setSelectedUid(""); return; }
+    // initializeProgress selects the local namespace synchronously, before its first await.
+    const sync = initializeProgress(uid);
+    setSelectedUid(uid);
+    void sync.catch(() => {
+      if (!disposed) showToast({ ok: false, text: "原生进度暂不可用，使用本地记录" });
+    }).finally(() => { if (!disposed) setReadyUid(uid); });
+    return () => { disposed = true; };
+  }, [uid, showToast]);
+  const retryLogin = useRef(false);
+  const waitingForVault = useRef(false);
   const startupLoginTriedRef = useRef(false);
   const silentLoginAttemptsRef = useRef<number[]>([]);
   const lastSilentLoginSuccessRef = useRef<number | null>(null);
@@ -574,7 +575,7 @@ function AppRoutes() {
     lastSilentLoginSuccessRef.current = null;
     lastAuthExpiredToastRef.current = null;
     // A fresh manual login gets one fresh automatic check-in attempt.
-    autoSignRef.current = null;
+    retryLogin.current = false;
     sessionRef.current = s;
     setSession(s);
   }, []);
@@ -587,9 +588,12 @@ function AppRoutes() {
       clearFavoriteRecommendationProfile(uid);
       favoriteFeedRevision.current += 1;
     }
-    autoSignRef.current = null;
+    retryLogin.current = false;
     sessionRef.current = null;
+    writeStorage("jm_auto_login", "0");
+    pauseDownloads();
     clearSession();
+    clearHomeFeeds();
     clearBackendSession();
     setSession(null);
   }, []);
@@ -613,14 +617,17 @@ function AppRoutes() {
     try {
       if (readStorage("jm_save_password") === "1" && readStorage("jm_auto_login") === "1") {
         username = readStorage("jm_login_username") ?? "";
-        const raw = readStorage("jm_login_password_b64") ?? "";
-        if (raw) password = decodeUtf8Base64(raw);
+        password = savedPassword();
       }
     } catch {
       // Unreadable saved credentials are unavailable.
     }
     const current = sessionRef.current;
     if (!username.trim() || !password) {
+      if (username.trim() && readStorage("jm_login_password_b64")?.startsWith("vault:")) {
+        retryLogin.current = true;
+        recordEvent("暂时无法读取本机登录凭据");
+      }
       onUnavailable?.();
       return false;
     }
@@ -640,6 +647,8 @@ function AppRoutes() {
         if (isAccountSession(current) && String(current.user.uid) !== String(nextSession.user.uid)) {
           throw new Error("保存的登录账号与当前会话不一致");
         }
+        retryLogin.current = false;
+        recordEvent("自动登录成功");
         saveSession(nextSession);
         lastSilentLoginSuccessRef.current = nextSession.savedAt;
         sessionRef.current = nextSession;
@@ -650,10 +659,13 @@ function AppRoutes() {
         if (sessionRef.current !== current) return false;
         const msg = e instanceof Error ? e.message : String(e);
         if (credentialsRejected(msg)) {
+          recordEvent("账号或密码无效");
           showToast({ ok: false, text: `自动登录失败：${msg}` });
           onLogout();
         } else {
-          showToast({ ok: false, text: `自动登录未完成：${msg}` });
+          retryLogin.current = true;
+          recordEvent("自动登录暂时失败");
+          showToast({ok:false,text:"自动登录未完成 · "+failureReason(e)});
         }
         return false;
       } finally {
@@ -698,52 +710,91 @@ function AppRoutes() {
     // 书架、后台再补登」，但首页会拿着游客会话先发一轮请求，数据是空的；
     // e2e「启动时自动登录」那条用例就是钉这个行为的。慢的原因在超时判定，
     // 已经在 silentReLogin 里修掉。
-    void silentReLogin().finally(() => setStartupCheckDone(true));
+    void (async ()=>{
+      // Android Keystore may be temporarily unavailable during cold start.
+      if (!session && readStorage("jm_session_v1")?.startsWith("vault:")) {
+        waitingForVault.current = true;
+        for (const ms of [250,750,1500]) {
+          await new Promise(resolve=>setTimeout(resolve,ms));
+          if (!waitingForVault.current || sessionRef.current) return;
+          const restored=loadSession();
+          if (restored) {
+            sessionRef.current=restored;
+            setSession(restored);
+            recordEvent("本机会话已恢复");
+            return;
+          }
+        }
+        recordEvent("本机会话暂时无法读取");
+      }
+      await silentReLogin();
+    })().finally(() => setStartupCheckDone(true));
   }, [session, silentReLogin]);
 
+  // A cached session is usable offline. Validate it without blocking local reading.
   useEffect(() => {
-    if (!session) return;
-    if (!autoSignEnabled()) return;
-
-    // 游客/无效会话打不了卡，等真实登录后再由 ensureLogin 触发
-    if (!isAccountSession(session)) return;
-    const uid = String(session.user.uid ?? "").trim();
-    if (!uid || autoSignRef.current === uid) return;
-    autoSignRef.current = uid;
-
-    let cancelled = false;
-    const run = async () => {
+    if (!startupCheckDone) return;
+    let stopped = false, running = false, retries = 0;
+    let pendingProbe = true;
+    let lastDay = dayKey();
+    let timer = 0;
+    const run = async (probe=false) => {
+      if (running || stopped || document.hidden || sessionRef.current !== session) return;
+      running = true;
+      if (probe) pendingProbe = false;
+      let retry = false;
       try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const daily = await invoke<any>("api_daily", {
-          userId: uid,
-          cookies: session.cookies,
-        });
-        if (cancelled) return;
-        const data = daily?.data ?? daily;
-        const record = data?.record ?? data?.records ?? [];
-        if (isSignedToday(record)) {
-          showToast({ ok: true, text: "今日已打卡" });
+        if (retryLogin.current && !probe) {
+          if (await silentReLogin()) return;
+          retry = retryLogin.current;
           return;
         }
-        const dailyId = extractDailyId(data);
-        if (!dailyId) return;
-        await invoke("api_daily_check", {
-          userId: uid,
-          dailyId,
-          cookies: session.cookies,
-        });
-        showToast({ ok: true, text: "自动打卡成功" });
-      } catch {
-        // ignore auto sign errors
-        showToast({ ok: false, text: "自动打卡失败" });
+        if (!isAccountSession(session)) { retry=retryLogin.current; return; }
+        const key = uid+":"+dayKey();
+        if (autoSignEnabled() && !completed.has(key)) {
+          const result = await checkIn(uid,onAuthExpired);
+          if (!stopped && sessionRef.current===session) showToast({ok:true,text:result.already?"今日已打卡":"自动打卡成功"});
+        } else if (probe && !autoSignEnabled() && readStorage("jm_auto_login")==="1") {
+          await readDaily(uid,onAuthExpired);
+          if (!stopped) recordEvent("启动会话检查完成");
+        }
+        retries = 0;
+      } catch (err) {
+        if (stopped) return;
+        retry = true;
+        if (!retries && autoSignEnabled()) showToast({ok:false,text:"自动签到未完成 · "+failureReason(err)});
+      } finally {
+        running = false;
+        if (retry && probe) pendingProbe = true;
+        if (retry && !stopped && retries < 2) {
+          clearTimeout(timer);
+          timer = window.setTimeout(()=>void run(probe),[6000,30000][retries++]);
+        }
       }
     };
-    void run();
-    return () => {
-      cancelled = true;
+    const wake = () => {
+      if (document.hidden) return;
+      clearTimeout(timer);
+      retries = 0;
+      void run(pendingProbe && !retryLogin.current);
     };
-  }, [session, showToast]);
+    const dateTimer = window.setInterval(()=>{
+      if (dayKey() !== lastDay) { lastDay = dayKey(); wake(); }
+    },30000);
+    window.addEventListener("online",wake);
+    window.addEventListener("jm:auto-sign",wake);
+    document.addEventListener("visibilitychange",wake);
+    // Let the first feed and its visible covers start before the daily check.
+    timer = window.setTimeout(()=>void run(true), 1800);
+    return ()=>{
+      stopped = true;
+      clearTimeout(timer);
+      clearInterval(dateTimer);
+      window.removeEventListener("online",wake);
+      window.removeEventListener("jm:auto-sign",wake);
+      document.removeEventListener("visibilitychange",wake);
+    };
+  }, [uid, session, startupCheckDone, showToast, silentReLogin, onAuthExpired]);
 
   const homeLayout = useMemo(
     () =>
@@ -758,10 +809,14 @@ function AppRoutes() {
     [ensureLogin, onAuthExpired, onLogout, session],
   );
 
+  const landing = pathname === "/" || pathname === "/home" || pathname === "/home/home";
+  if (startupCheckDone && uid && (selectedUid !== uid || (!landing && readyUid !== uid))) return <Loading />;
   if (!startupCheckDone) {
     return (
       <StartupSplash
         onManualLogin={() => {
+          waitingForVault.current=false;
+          retryLogin.current=false;
           setStartupCheckDone(true);
           navigate("/login", { replace: true });
         }}

@@ -19,6 +19,9 @@ type ShellBridge = {
   pickExportDir?: () => void;
   clearExportDir?: () => boolean;
   exportDirWritable?: () => boolean;
+  pickBackup?: (path: string) => void;
+  releaseImport?: () => void;
+  copyExport?: (relative: string, path: string) => void;
   copyToTree?: (relativePath: string, sourcePath: string) => string;
 };
 
@@ -109,8 +112,32 @@ export function subscribeExportDirChange(callback: () => void): () => void {
 }
 
 /** Streams one staged file into the picked folder. Empty string means success. */
-export function copyIntoTree(relativePath: string, sourcePath: string): string {
+type FileWindow = Window & { __jmFileDone?: (value: string | null, reason: string) => void };
+function runFileAction(start: () => void) {
+  const host = window as FileWindow;
+  return new Promise<string | null>((resolve, reject) => {
+    if (host.__jmFileDone) return reject(Error("另一项文件操作正在进行"));
+    host.__jmFileDone = (result, error) => {
+      delete host.__jmFileDone;
+      if (error) reject(Error(error));
+      else resolve(result);
+    };
+    try { start(); } catch (e) { delete host.__jmFileDone; reject(e); }
+  });
+}
+
+export function pickBackup(path = "") {
   const bridge = shellBridge();
+  if (!bridge?.pickBackup) return Promise.resolve(path || window.prompt("导入路径（zip 包）"));
+  return runFileAction(() => bridge.pickBackup!(path));
+}
+
+export async function copyIntoTree(relativePath: string, sourcePath: string): Promise<string> {
+  const bridge = shellBridge();
+  if (bridge?.copyExport) {
+    await runFileAction(() => bridge.copyExport!(relativePath, sourcePath));
+    return "";
+  }
   if (!bridge?.copyToTree) return "当前平台不支持自定义目录";
   return bridge.copyToTree(relativePath, sourcePath) || "";
 }

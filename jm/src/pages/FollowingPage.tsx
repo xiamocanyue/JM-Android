@@ -1,3 +1,5 @@
+import {useSearchParams} from "react-router-dom";
+import Updates, {useUnread} from "../follow/Updates";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Heart, Plus } from "lucide-react";
 
@@ -229,6 +231,10 @@ function AuthorWorks({ uid, author, sort, account, session, onAuthExpired, onOpe
 function FollowingShelf(props: PageProps & { uid: string; account: boolean }) {
   const { uid } = props;
   const { showToast } = useToast();
+  const [params,setParams] = useSearchParams();
+  const updates=params.get("tab")==="updates";
+  const setUpdates=(enabled:boolean)=>setParams(enabled ? {tab:"updates"} : {},{replace:true});
+  const unread = useUnread(uid);
   const [authors, setAuthors] = useState(() => getFollowedAuthors(uid));
   const [selection, setSelection] = useState(() => lastSelection.get(uid));
   const [favoritesFirst, setFavoritesFirst] = useState(false);
@@ -257,7 +263,7 @@ function FollowingShelf(props: PageProps & { uid: string; account: boolean }) {
     if (card.offsetLeft < strip.scrollLeft + safe) strip.scrollLeft = card.offsetLeft - safe;
     const right = card.offsetLeft + card.offsetWidth + safe;
     if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
-  }, [selectedKey, sort, uid, authors]);
+  }, [selectedKey, sort, uid, authors,updates]);
   useEffect(() => {
     if (!adding && !actions && !confirm) return;
     return registerBackHandler(() => {
@@ -272,6 +278,15 @@ function FollowingShelf(props: PageProps & { uid: string; account: boolean }) {
   const openAdd = () => { setName(""); setAdding(true); };
   return (
     <div className="flex min-w-0 flex-col gap-4">
+      <div className="flex justify-center gap-8 border-b border-zinc-200 text-sm font-semibold">
+        {["关注作者","最近更新"].map((title,i)=><button key={title} aria-pressed={updates===!!i}
+          className={"inline-flex h-11 items-center gap-1.5 border-b-2 px-1 "+(updates===!!i?"border-accent text-accent":"border-transparent text-zinc-500")}
+          onClick={()=>setUpdates(!!i)}>{title}
+          {i===1 && unread>0 && <span className="rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] text-white">{unread>99?"99+":unread}</span>}
+        </button>)}
+      </div>
+      <Updates uid={uid} open={props.onOpenComic} visible={updates} refreshAuth={props.onAuthExpired} />
+      {!updates && <>
       {authors.length ? (
         <div className="flex items-start gap-1 rounded-xl border border-zinc-200 bg-surface px-2 py-1">
           <div
@@ -309,6 +324,7 @@ function FollowingShelf(props: PageProps & { uid: string; account: boolean }) {
           onUnfollow={() => setConfirm(selected.name)}
         />
       ) : null}
+      </>}
       {adding ? (
         <Modal label="添加关注作者" className={modalClass} onClose={() => setAdding(false)}>
           <form className="space-y-3" onSubmit={(event) => {

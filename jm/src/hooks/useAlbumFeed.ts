@@ -1,3 +1,4 @@
+import { validAlbum } from "../sources/albumGuard";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { isAuthExpiredError, refreshSessionForRetry, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
@@ -37,7 +38,7 @@ export function parseAlbumPage(data: {
     const id = row?.id ?? row?.aid;
     if (typeof id !== "string" && typeof id !== "number") continue;
     const aid = String(id).trim();
-    if (!aid || aid === "-1") continue;
+    if (!validAlbum(aid,row.name ?? row.title,row.author ?? row.authors,row.coverUrl)) continue;
     items.push({
       aid,
       title: firstText(row.name, row.title, row.album_name) || `${fallbackTitle} ${aid}`,
@@ -76,7 +77,7 @@ export type AlbumFeedSnapshot = {
   folders?: Folder[];
 };
 
-const BATCH_SIZE = 20;
+export const BATCH_SIZE = 20;
 // A detail-page mutation must invalidate an older list snapshot before returning to it.
 export const favoriteFeedRevision = { current: 0 };
 
@@ -95,13 +96,15 @@ export function useAlbumFeed(
   fetchPage: (page: number) => Promise<AlbumFeedPage>,
   onAuthExpired: () => void | Promise<boolean>,
   initial?: AlbumFeedSnapshot,
-  options?: { maxPagesPerFill?: number },
+  options?: { maxPagesPerFill?: number; revalidate?: boolean; firstScreenSize?: number },
 ) {
   const maxPagesPerFill = options?.maxPagesPerFill ?? 4;
+  const revalidate = options?.revalidate ?? false;
+  const firstScreenSize = options?.firstScreenSize;
   const [feed, setFeed] = useState(initial ?? emptyFeed);
   const feedRef = useRef(feed);
   const activeRequest = useRef<object | null>(null);
-  const [busy, setBusy] = useState(!initial);
+  const [busy, setBusy] = useState(!initial || revalidate);
   const [failure, setFailure] = useState<{ text: string; reset: boolean } | null>(null);
 
   function update(next: AlbumFeedSnapshot) {
@@ -118,6 +121,7 @@ export function useAlbumFeed(
 
     let next = { ...(reset ? emptyFeed : feedRef.current), limit };
     const buffer = [...next.buffer];
+    const target = firstScreenSize ? buffer.length + firstScreenSize : limit;
     const seen = new Set(buffer.map((item) => item.aid));
     let pagesFetched = 0;
     let retriedAuth = false;
@@ -156,29 +160,39 @@ export function useAlbumFeed(
           total,
           folders: page.folders ?? next.folders,
         };
-        update(next);
+        // Preserve the last good page across empty/failed partial scans.
+        if (buffer.length || !reset || !firstScreenSize || !feedRef.current.buffer.length) update(next);
+        if (buffer.length >= target) break;
+      }
+      if (firstScreenSize && reset && !buffer.length && feedRef.current.buffer.length) {
+        // A sparse filter may still match on a later page. Keep the new cursor.
+        if (next.hasMore) { update(next); return; }
+        setFailure({text:"暂时没有新结果，正在显示上次的内容", reset:true});
       }
       if (pagesFetched === 0) update(next);
     } catch (error) {
       if (activeRequest.current !== request) return;
       if (!reset && pagesFetched === 0) update(next);
-      setFailure({ text: requestErrorText(error), reset: reset && pagesFetched === 0 });
+      setFailure({ text: requestErrorText(error), reset: reset && (pagesFetched === 0 || (!!firstScreenSize && !buffer.length)) });
     } finally {
       if (activeRequest.current === request) {
         activeRequest.current = null;
         setBusy(false);
       }
     }
-  }, [fetchPage, maxPagesPerFill, onAuthExpired]);
+  }, [fetchPage, maxPagesPerFill, onAuthExpired, firstScreenSize]);
 
   const refresh = useCallback(() => fill(BATCH_SIZE, true), [fill]);
 
   useEffect(() => {
-    if (!initial) void refresh();
+    if (!initial || revalidate) void refresh();
     return () => { activeRequest.current = null; };
-  }, [initial, refresh]);
+  }, [initial, refresh, revalidate]);
 
-  const loadMore = () => fill(feedRef.current.limit + BATCH_SIZE, false);
+  const loadMore = () => {
+    const { buffer, limit } = feedRef.current;
+    return fill(firstScreenSize && buffer.length < limit ? limit : limit + BATCH_SIZE, false);
+  };
   const retry = () => failure?.reset ? refresh() : fill(feedRef.current.limit, false);
 
   const remove = (aids: ReadonlySet<string>) => {
