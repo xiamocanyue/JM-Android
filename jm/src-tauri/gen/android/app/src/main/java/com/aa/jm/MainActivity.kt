@@ -11,7 +11,12 @@ import javax.crypto.spec.GCMParameterSpec
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -30,7 +35,7 @@ import java.io.File
 /**
  * Native side of the shell bridge exposed to the web layer as `window.JMShell`.
  *
- * Four responsibilities:
+ * Responsibilities:
  *
  * 1. Keep the status/navigation bar icons in sync with the in-app theme.
  *    `tauri-plugin-edge-to-edge` derives them from the *system* night mode once,
@@ -51,6 +56,8 @@ import java.io.File
  *    Framework, so the tree URI is captured with a system folder picker, its
  *    permission persisted, and files are streamed into it from a staged copy.
  *
+ * 5. Report default-network changes and foreground transitions to the WebView.
+ *
  * The bridge is only reachable from the bundled frontend, which is the only
  * content this WebView loads.
  */
@@ -68,9 +75,80 @@ class MainActivity : TauriActivity() {
   /** Set from JS while the reader has claimed the volume rocker. */
   @Volatile private var volumeKeyPaging = false
 
+  private val networkHandler = Handler(Looper.getMainLooper())
+  private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+  private val generation = java.util.concurrent.atomic.AtomicLong()
+  private var listening = false
+  private var currentNetwork: Network? = null
+  private var fingerprint: NetworkFingerprint? = null
+  private var pendingMajor = false
+  private val publishNetwork = Runnable {
+    val major = pendingMajor
+    pendingMajor = false
+    val gen = generation.incrementAndGet()
+    notifyJs("window.__jmNetworkChanged?.($gen, $major)")
+  }
+
+  private fun fingerprint(network: Network, caps: NetworkCapabilities?): NetworkFingerprint {
+    val transports = setOf(NetworkCapabilities.TRANSPORT_WIFI,
+      NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_VPN)
+    return NetworkFingerprint(network.networkHandle,
+      caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true,
+      caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+      transports.filterTo(mutableSetOf()) { caps?.hasTransport(it) == true })
+  }
+
+  // Serialize callbacks on the main thread, including API 24/25 where the
+  // registerDefaultNetworkCallback overload taking a Handler is unavailable.
+  private fun updateNetwork(network: Network, caps: NetworkCapabilities?) {
+    val previous = fingerprint
+    currentNetwork = network
+    val next = fingerprint(network, caps)
+    fingerprint = next
+    val major = next.changeFrom(previous) ?: return
+    pendingMajor = pendingMajor || major
+    networkHandler.removeCallbacks(publishNetwork)
+    networkHandler.postDelayed(publishNetwork, 800L)
+  }
+
+  private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+    override fun onAvailable(network: Network) {
+      networkHandler.post {
+        if (listening && currentNetwork != network) updateNetwork(network, null)
+      }
+    }
+
+    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+      networkHandler.post {
+        if (listening && currentNetwork == network) updateNetwork(network, caps)
+      }
+    }
+
+    override fun onLost(network: Network) {
+      networkHandler.post {
+        if (listening && currentNetwork == network) {
+          currentNetwork = null
+          fingerprint = null
+          pendingMajor = false
+          networkHandler.removeCallbacks(publishNetwork)
+        }
+      }
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+
+    val initial = connectivity.activeNetwork
+    currentNetwork = initial
+    fingerprint = initial?.let { fingerprint(it, connectivity.getNetworkCapabilities(it)) }
+    try {
+      connectivity.registerDefaultNetworkCallback(networkCallback)
+      listening = true
+    } catch (e: RuntimeException) {
+      Log.w(TAG, "Network callback unavailable", e)
+    }
 
     onBackPressedDispatcher.addCallback(
       this,
@@ -180,7 +258,17 @@ class MainActivity : TauriActivity() {
     webView.addJavascriptInterface(ShellBridge(), "JMShell")
   }
 
+  override fun onResume() {
+    super.onResume()
+    notifyJs("window.__jmAppResumed?.()")
+  }
+
   override fun onDestroy() {
+    if (listening) {
+      listening = false
+      connectivity.unregisterNetworkCallback(networkCallback)
+    }
+    networkHandler.removeCallbacksAndMessages(null)
     fileWorker.shutdown()
     webViewRef = null
     super.onDestroy()
@@ -200,6 +288,9 @@ class MainActivity : TauriActivity() {
   }
 
   inner class ShellBridge {
+    @JavascriptInterface
+    fun networkGeneration(): Long = generation.get()
+
     @JavascriptInterface
     fun pickBackup(path: String) {
       runOnUiThread {

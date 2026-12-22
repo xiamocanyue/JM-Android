@@ -20,6 +20,7 @@ type ShellBridge = {
   setKeepScreenOn?: (enabled: boolean) => void;
   setVolumeKeyPaging?: (enabled: boolean) => void;
   setBackInterception?: (enabled: boolean) => void;
+  networkGeneration?: () => number;
 };
 
 /** `+1` = next page, `-1` = previous page. */
@@ -32,7 +33,73 @@ type ShellWindow = Window & {
   JMShell?: ShellBridge;
   __jmConsumeBack?: () => boolean;
   __jmVolumeKey?: (delta: number) => void;
+  __jmNetworkChanged?: (gen: number, major: boolean) => void;
+  __jmAppResumed?: () => void;
 };
+
+export type NativeNetworkChange = {
+  gen: number;
+  major: boolean;
+};
+
+export const NATIVE_APP_RESUMED_EVENT = "jm:app-resumed";
+
+let lastSeenNetworkGeneration = 0;
+let pendingNativeNetworkChange: NativeNetworkChange | null = null;
+
+export function readNetworkGeneration(): number {
+  const bridge = shellBridge();
+  if (typeof bridge?.networkGeneration !== "function") return 0;
+  try {
+    const gen = Number(bridge.networkGeneration());
+    return Number.isFinite(gen) && gen > 0 ? gen : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function clearPendingNativeNetworkChange(gen?: number): void {
+  if (!pendingNativeNetworkChange) return;
+  if (gen === undefined || pendingNativeNetworkChange.gen <= gen) {
+    pendingNativeNetworkChange = null;
+  }
+}
+
+export function consumePendingNativeNetworkChange(): NativeNetworkChange | null {
+  const nativeGen = readNetworkGeneration();
+  if (nativeGen > lastSeenNetworkGeneration) {
+    lastSeenNetworkGeneration = nativeGen;
+    pendingNativeNetworkChange = {
+      gen: nativeGen,
+      major: true,
+    };
+  }
+  const next = pendingNativeNetworkChange;
+  pendingNativeNetworkChange = null;
+  return next;
+}
+
+function handleNativeNetworkChanged(gen: number, major: boolean): void {
+  const normalizedGen = typeof gen === "number" && Number.isFinite(gen) ? gen : 0;
+  if (normalizedGen > 0 && normalizedGen <= lastSeenNetworkGeneration) return;
+  if (normalizedGen > lastSeenNetworkGeneration) {
+    lastSeenNetworkGeneration = normalizedGen;
+  }
+  const isMajor = Boolean(major);
+  pendingNativeNetworkChange = {
+    gen: Math.max(normalizedGen, pendingNativeNetworkChange?.gen ?? 0),
+    major: Boolean(pendingNativeNetworkChange?.major || isMajor),
+  };
+  window.dispatchEvent(
+    new CustomEvent("jm:network-changed", {
+      detail: { gen: normalizedGen, major: isMajor, source: "native" },
+    }),
+  );
+}
+
+function handleNativeAppResumed(): void {
+  window.dispatchEvent(new CustomEvent(NATIVE_APP_RESUMED_EVENT, { detail: { source: "native-resume" } }));
+}
 
 const KEYBOARD_OPEN_CLASS = "jm-keyboard-open";
 /** Mirrors the plugin's `--keyboard-height`, in CSS pixels. */
@@ -175,6 +242,15 @@ export function initShell(): () => void {
   const shellWindow = window as ShellWindow;
   shellWindow.__jmConsumeBack = consumeBack;
   shellWindow.__jmVolumeKey = dispatchVolumeKey;
+  shellWindow.__jmNetworkChanged = handleNativeNetworkChanged;
+  shellWindow.__jmAppResumed = handleNativeAppResumed;
+
+  // Capture any native network change that already fired before WebView was ready.
+  const initialGen = readNetworkGeneration();
+  if (initialGen > lastSeenNetworkGeneration) {
+    lastSeenNetworkGeneration = initialGen;
+    pendingNativeNetworkChange = { gen: initialGen, major: true };
+  }
 
   const bridge = shellBridge();
   const root = document.documentElement;
@@ -227,6 +303,8 @@ export function initShell(): () => void {
     setVolumeKeyPaging(null);
     delete shellWindow.__jmConsumeBack;
     delete shellWindow.__jmVolumeKey;
+    delete shellWindow.__jmNetworkChanged;
+    delete shellWindow.__jmAppResumed;
     setKeepScreenOn(false);
     setImmersive(false);
   };

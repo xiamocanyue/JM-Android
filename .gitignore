@@ -47,6 +47,7 @@ jm/src-tauri/.tmp-build
 
 # Local planning notes (do not upload)
 GeminiPlan.md
+codexplan.md
 
 # Distribute installers as GitHub Release assets only.
 /*.apk

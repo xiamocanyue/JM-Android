@@ -19,6 +19,10 @@ use tauri::Manager;
 mod paths;
 mod pdf;
 mod route_health;
+mod network;
+
+use api_transport::{refresh_domains, request_api, RequestKind};
+use network::{client_builder, download_image, normalize_proxy_url, reset_network, update_client, Pool};
 mod scramble;
 
 use paths::{normalize_image_url, picture_name_of, picture_page_key, sanitize_path_component};
@@ -28,14 +32,11 @@ static LOG_WRITER: OnceLock<Mutex<LogWriter>> = OnceLock::new();
 static LOG_LINE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static LOG_LEVEL: OnceLock<LogLevel> = OnceLock::new();
 static APP_CONFIG: OnceLock<Mutex<AppConfig>> = OnceLock::new();
-static HTTP_CLIENT_CACHE: OnceLock<Mutex<Option<(Option<String>, reqwest::Client)>>> =
-    OnceLock::new();
 static COVER_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 static COVER_TEMP_FILE_NONCE: AtomicUsize = AtomicUsize::new(0);
 static REGISTER_COOKIE_JAR: OnceLock<Arc<reqwest::cookie::Jar>> = OnceLock::new();
 static JM_API_BASES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static JM_API_BASE_INDEX: AtomicUsize = AtomicUsize::new(0);
-static LAST_AUTO_DOMAIN_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
 static READ_PROGRESS_DB: OnceLock<Result<sled::Db, String>> = OnceLock::new();
 static READ_PROGRESS_BACKUP_LOCK: Mutex<()> = Mutex::new(());
 static OFFLINE_META_LOCK: Mutex<()> = Mutex::new(());
@@ -48,7 +49,7 @@ static READ_CACHE_TRIM_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 const JM_HEADER_VER: &str = "1.7.5";
 const JM_APP_VERSION: &str = "2.0.6";
 const JM_API_BASE_DEFAULT: &str = "https://www.cdnhth.club";
-const JM_API_BASE_LIST_DEFAULT: &[&str] = &["www.cdngwc.cc"];
+const JM_API_BASE_LIST_DEFAULT: &[&str] = &["www.cdngwc.cc", "www.cdnhth.club"];
 const JM_API_DOMAIN_SERVER_LIST: &[&str] = &[
     "https://rup4a04-c01.tos-ap-southeast-1.bytepluses.com/newsvr-2025.txt",
     "https://rup4a04-c02.tos-cn-hongkong.bytepluses.com/newsvr-2025.txt",
@@ -58,7 +59,6 @@ const JM_APP_DATA_SECRET_DEFAULT: &str = "185Hcomic3PAPP7R";
 const JM_APP_TOKEN_SECRET_DEFAULT: &str = "18comicAPP";
 const JM_APP_TOKEN_SECRET_2_DEFAULT: &str = "18comicAPPContent";
 const JM_API_DOMAIN_SERVER_SECRET: &str = "diosfjckwpqpdfjkvnqQjsik";
-const AUTO_DOMAIN_REFRESH_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 const LOG_ROTATE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_ROTATE_FILES: usize = 3;
 const DEFAULT_READ_CACHE_MAX_MB: u64 = 1024;
@@ -110,6 +110,8 @@ macro_rules! logd {
         log_line(LogLevel::Debug, file!(), line!(), format_args!($($arg)+));
     };
 }
+
+mod api_transport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -338,15 +340,6 @@ struct ImagePayload {
     data_b64: String,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ApiBaseLatency {
-    base: String,
-    ms: i64,
-    ok: bool,
-    status: Option<u16>,
-}
-
 #[derive(Clone, Default)]
 struct CancelToken {
     flag: Arc<AtomicBool>,
@@ -370,28 +363,6 @@ impl CancelToken {
             notified.await;
         }
     }
-}
-
-async fn run_with_cancel<T>(
-    token: Option<&CancelToken>,
-    fut: impl Future<Output = T>,
-) -> Result<T, String> {
-    let Some(token) = token else {
-        return Ok(fut.await);
-    };
-    if token.is_cancelled() {
-        return Err("cancelled".to_string());
-    }
-
-    let mut cancel_fut = std::pin::pin!(token.cancelled());
-    let mut fut = std::pin::pin!(fut);
-    std::future::poll_fn(|cx| {
-        if cancel_fut.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(Err("cancelled".to_string()));
-        }
-        fut.as_mut().poll(cx).map(Ok)
-    })
-    .await
 }
 
 #[derive(Default)]
@@ -975,48 +946,6 @@ fn current_socks_proxy() -> Option<String> {
         .and_then(|c| c.socks_proxy.clone())
 }
 
-#[allow(dead_code)]
-
-
-fn http_client() -> Result<reqwest::Client, String> {
-    let mut cache = HTTP_CLIENT_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .map_err(|_| "http client cache lock poisoned".to_string())?;
-    let proxy = current_socks_proxy()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some((cached_proxy, client)) = cache.as_ref() {
-        if cached_proxy == &proxy {
-            return Ok(client.clone());
-        }
-    }
-
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
-        .pool_idle_timeout(Duration::from_secs(20))
-        .tcp_keepalive(Duration::from_secs(15))
-        .pool_max_idle_per_host(8);
-    if let Some(p) = &proxy {
-        builder =
-            builder.proxy(reqwest::Proxy::all(p).map_err(|e| format!("invalid proxy url: {e}"))?);
-    }
-    let client = builder
-        .build()
-        .map_err(|e| format!("create http client failed: {e}"))?;
-    *cache = Some((proxy, client.clone()));
-    Ok(client)
-}
-
-fn reset_http_client() {
-    if let Some(lock) = HTTP_CLIENT_CACHE.get() {
-        if let Ok(mut cache) = lock.lock() {
-            *cache = None;
-        }
-    }
-}
-
 fn extract_build_tag(version: &str) -> Option<String> {
     let trimmed = version.trim();
     let (_, suffix) = trimmed.split_once('+')?;
@@ -1102,14 +1031,8 @@ fn register_cookie_jar() -> Arc<reqwest::cookie::Jar> {
 }
 
 fn register_client() -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().cookie_provider(register_cookie_jar());
-    if let Some(p) = current_socks_proxy() {
-        if !p.trim().is_empty() {
-            builder = builder
-                .proxy(reqwest::Proxy::all(&p).map_err(|e| format!("invalid proxy url: {e}"))?);
-        }
-    }
-    builder
+    client_builder(current_socks_proxy().as_deref())?
+        .cookie_provider(register_cookie_jar())
         .build()
         .map_err(|e| format!("create http client failed: {e}"))
 }
@@ -1495,7 +1418,7 @@ async fn api_config_get() -> Result<PublicAppConfig, String> {
         .map_err(|_| "config lock poisoned".to_string())?
         .clone();
     Ok(PublicAppConfig {
-        api_base_selected: cfg.api_base_selected,
+        api_base_selected: None,
         socks_proxy: cfg.socks_proxy,
     })
 }
@@ -1538,30 +1461,30 @@ fn api_config_set_read_cache_max_mb(
 }
 
 #[tauri::command]
-async fn api_config_set_socks_proxy(proxy: Option<String>) -> Result<(), String> {
-    let proxy = proxy.and_then(|s| {
-        let t = s.trim().to_string();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t)
-        }
-    });
-
+async fn api_config_set_socks_proxy(proxy: Option<String>) -> Result<bool, String> {
+    let proxy = proxy.as_deref().map(normalize_proxy_url).filter(|p| !p.is_empty());
     if let Some(p) = &proxy {
         reqwest::Proxy::all(p).map_err(|e| format!("invalid proxy url: {e}"))?;
     }
-
     {
-        let mut cfg = config_state()
-            .lock()
-            .map_err(|_| "config lock poisoned".to_string())?;
-        cfg.socks_proxy = proxy;
-        save_config_to_disk(&cfg)?;
-        route_health::reset();
+        let mut cfg = config_state().lock().map_err(|_| "config lock poisoned".to_owned())?;
+        if cfg.socks_proxy.as_deref().map(normalize_proxy_url).filter(|p| !p.is_empty()) == proxy {
+            return Ok(false);
+        }
+        let mut next = cfg.clone();
+        next.socks_proxy = proxy;
+        save_config_to_disk(&next)?;
+        *cfg = next;
     }
-    reset_http_client();
-    Ok(())
+    reset_network();
+    Ok(true)
+}
+
+#[tauri::command]
+async fn api_network_reset(major: bool) {
+    if major {
+        reset_network();
+    }
 }
 
 #[tauri::command]
@@ -1582,7 +1505,7 @@ async fn app_update_check(app: tauri::AppHandle) -> Result<UpdateCheckInfo, Stri
         .as_deref()
         .map(|t| t.starts_with("jm-"))
         .unwrap_or_else(|| !current_version.contains(['+', '-']));
-    let client = http_client()?;
+    let client = update_client()?;
     let resp = client
         .get("https://api.github.com/repos/xiamocanyue/JM-Android/releases/latest")
         .header(reqwest::header::USER_AGENT, "jm-tauri")
@@ -1694,7 +1617,7 @@ async fn app_update_download(
     std::fs::create_dir_all(&target_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let dest = target_dir.join(&safe_name);
 
-    let client = http_client()?;
+    let client = update_client()?;
     let mut resp = client
         .get(trimmed)
         .header(reqwest::header::USER_AGENT, "jm-tauri")
@@ -1933,9 +1856,8 @@ async fn api_proxy_check(proxy: Option<String>) -> Result<String, String> {
         return Err("未配置SOCKS代理".to_string());
     };
 
-    let client = reqwest::Client::builder()
+    let client = client_builder(Some(&proxy))?
         .timeout(Duration::from_secs(8))
-        .proxy(reqwest::Proxy::all(&proxy).map_err(|e| format!("invalid proxy url: {e}"))?)
         .build()
         .map_err(|e| format!("create http client failed: {e}"))?;
 
@@ -2075,42 +1997,28 @@ fn cookie_header(cookies: &HashMap<String, String>) -> String {
         .join("; ")
 }
 
-fn normalize_api_base(input: &str) -> Option<String> {
+fn normalize_api_base_root(input: &str) -> Option<String> {
     let raw = input.trim();
-    if raw.is_empty() {
+    let raw = raw.strip_prefix("https://").unwrap_or(raw).trim_end_matches('/');
+    if raw.contains(['/', '?', '#', '@', '\\']) || raw.chars().any(char::is_whitespace) {
         return None;
     }
-    let with_scheme = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw.to_string()
-    } else {
-        format!("https://{raw}")
-    };
-    Some(with_scheme.trim_end_matches('/').to_string())
-}
-
-fn normalize_api_base_root(input: &str) -> Option<String> {
-    let normalized = normalize_api_base(input)?;
-    if let Some(pos) = normalized.find("://") {
-        let rest = &normalized[(pos + 3)..];
-        if let Some(slash) = rest.find('/') {
-            let prefix = &normalized[..pos];
-            let host = &rest[..slash];
-            return Some(format!("{prefix}://{host}"));
-        }
+    let url = reqwest::Url::parse(&format!("https://{raw}")).ok()?;
+    let host = url.domain()?;
+    if !host.contains('.') || host.len() > 253 || host.split('.').any(|label| {
+        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return None;
     }
-    Some(normalized)
+    Some(url.origin().ascii_serialization())
 }
 
 fn parse_api_domain_list(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in text.lines() {
-        for token in line.split(|c: char| c == ',' || c.is_whitespace()) {
-            if let Some(v) = normalize_api_base_root(token) {
-                if !out.contains(&v) {
-                    out.push(v);
-                }
-            }
-        }
+    let mut out = Vec::new();
+    for token in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|v| !v.is_empty()) {
+        let Some(root) = normalize_api_base_root(token) else { return Vec::new() };
+        if !out.contains(&root) { out.push(root); }
     }
     out
 }
@@ -2222,17 +2130,7 @@ fn load_api_base_list() -> Vec<String> {
 }
 
 fn api_bases_state() -> &'static Mutex<Vec<String>> {
-    JM_API_BASES.get_or_init(|| {
-        let list = load_api_base_list();
-        if let Ok(cfg) = config_state().lock() {
-            if let Some(sel) = &cfg.api_base_selected {
-                if let Some(idx) = list.iter().position(|b| b == sel) {
-                    JM_API_BASE_INDEX.store(idx, Ordering::Relaxed);
-                }
-            }
-        }
-        Mutex::new(list)
-    })
+    JM_API_BASES.get_or_init(|| Mutex::new(load_api_base_list()))
 }
 
 fn get_api_bases() -> Vec<String> {
@@ -2243,14 +2141,7 @@ fn get_api_bases() -> Vec<String> {
 }
 
 fn set_api_bases(bases: &mut Vec<String>, list: Vec<String>) {
-    let selected = config_state()
-        .lock()
-        .ok()
-        .and_then(|c| c.api_base_selected.clone());
-    let prev = bases.get(JM_API_BASE_INDEX.load(Ordering::Relaxed));
-    let next_idx = selected
-        .as_ref()
-        .or(prev)
+    let next_idx = bases.get(JM_API_BASE_INDEX.load(Ordering::Relaxed))
         .and_then(|target| list.iter().position(|base| base == target))
         .unwrap_or(0);
     *bases = list;
@@ -2286,7 +2177,6 @@ fn update_api_domain_cache(list: Vec<String>) -> Result<(), String> {
         save_api_domain_cache(&list)?;
         set_api_bases(&mut bases, list);
     }
-    reset_http_client();
     Ok(())
 }
 
@@ -2295,8 +2185,7 @@ fn api_base_candidates() -> Vec<String> {
     if bases.is_empty() { return bases; }
     let start = JM_API_BASE_INDEX.load(Ordering::Relaxed) % bases.len();
     bases.rotate_left(start);
-    let selected = config_state().lock().ok().and_then(|cfg| cfg.api_base_selected.clone());
-    route_health::sort(&mut bases, selected.as_deref());
+    route_health::sort(&mut bases);
     bases
 }
 
@@ -2318,10 +2207,6 @@ fn should_retry_status(status: reqwest::StatusCode) -> bool {
     matches!(code, 403 | 500 | 502 | 503 | 504 | 520 | 524) || status.is_server_error()
 }
 
-fn should_retry_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
-}
-
 fn format_reqwest_error(err: &reqwest::Error) -> String {
     let mut message = err.to_string();
     let mut source = err.source();
@@ -2332,13 +2217,6 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
     message
 }
 
-fn should_retry_body(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("404 not found")
-        || lower.contains("apache server")
-        || lower.contains("cloudflare")
-}
-
 #[tauri::command]
 fn api_api_base_current() -> Result<String, String> {
     current_api_base().ok_or_else(|| "api base unavailable".to_string())
@@ -2347,90 +2225,6 @@ fn api_api_base_current() -> Result<String, String> {
 #[tauri::command]
 fn api_api_base_list() -> Result<Vec<String>, String> {
     Ok(get_api_bases())
-}
-
-#[tauri::command]
-fn api_api_base_select(base: String) -> Result<String, String> {
-    if base.is_empty() {
-        {
-            let mut cfg = config_state().lock().map_err(|_| "config lock poisoned".to_string())?;
-            cfg.api_base_selected = None;
-            save_config_to_disk(&cfg)?;
-        }
-        return api_api_base_current();
-    }
-    let normalized =
-        normalize_api_base_root(&base).ok_or_else(|| "invalid api base".to_string())?;
-    {
-        let bases = api_bases_state()
-            .lock()
-            .map_err(|_| "api domain cache lock poisoned".to_string())?;
-        let idx = bases
-            .iter()
-            .position(|b| b == &normalized)
-            .ok_or_else(|| format!("api base not found: {normalized}"))?;
-        let mut cfg = config_state()
-            .lock()
-            .map_err(|_| "config lock poisoned".to_string())?;
-        cfg.api_base_selected = Some(normalized.clone());
-        save_config_to_disk(&cfg)?;
-        JM_API_BASE_INDEX.store(idx, Ordering::Relaxed);
-    }
-
-    reset_http_client();
-    Ok(normalized)
-}
-
-#[tauri::command]
-async fn api_api_base_latency() -> Result<Vec<ApiBaseLatency>, String> {
-    let bases = get_api_bases();
-    let client = http_client()?;
-    let mut out = Vec::with_capacity(bases.len());
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-    for base in bases {
-        let url = format!("{}/latest/?page=0", base.trim_end_matches('/'));
-        let started = Instant::now();
-        let resp = tokio::time::timeout(
-            Duration::from_secs(5),
-            client
-                .get(&url)
-                .header("tokenparam", tokenparam.clone())
-                .header("token", token.clone())
-                .header(
-                    "user-agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43",
-                )
-                .header("accept-encoding", "identity")
-                .header("version", JM_APP_VERSION)
-                .send(),
-        )
-        .await;
-        let mut ok = false;
-        let mut status = None;
-        match resp {
-            Ok(Ok(r)) => {
-                status = Some(r.status().as_u16());
-                ok = r.status().is_success();
-            }
-            Ok(Err(_)) => {}
-            Err(_) => {}
-        }
-        route_health::record(&base, started, ok);
-        out.push(ApiBaseLatency {
-            base,
-            ms: started.elapsed().as_millis() as i64,
-            ok,
-            status,
-        });
-    }
-    Ok(out)
 }
 
 fn parse_series_latest(series: &[serde_json::Value]) -> Option<(String, Option<String>)> {
@@ -2470,12 +2264,11 @@ fn parse_series_latest(series: &[serde_json::Value]) -> Option<(String, Option<S
 async fn fetch_api_domain_list() -> Result<Vec<String>, String> {
     let mut last_err: Option<String> = None;
     for url in JM_API_DOMAIN_SERVER_LIST {
-        let client = http_client()?;
+        let client = Pool::Read.client()?;
         logl!("[tauri][api] domain fetch start url={}", url);
         let resp = match client.get(*url).send().await {
             Ok(r) => r,
             Err(e) => {
-                reset_http_client();
                 let e = format_reqwest_error(&e);
                 logl!("[tauri][api] domain fetch error url={} err={}", url, e);
                 last_err = Some(format!("fetch failed: {e}"));
@@ -2494,7 +2287,6 @@ async fn fetch_api_domain_list() -> Result<Vec<String>, String> {
         let body = match resp.text().await {
             Ok(body) => body,
             Err(e) => {
-                reset_http_client();
                 let e = format_reqwest_error(&e);
                 logl!("[tauri][api] domain fetch read error url={} err={}", url, e);
                 last_err = Some(format!("read response body failed: {e}"));
@@ -2540,38 +2332,7 @@ async fn fetch_api_domain_list() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 async fn api_api_domain_fetch() -> Result<Vec<String>, String> {
-    reset_http_client();
-    let list = fetch_api_domain_list().await?;
-    update_api_domain_cache(list.clone())?;
-    Ok(list)
-}
-
-async fn maybe_refresh_domains_after_all_failed() -> bool {
-    let now = now_unix_ms() as u64;
-    let last = LAST_AUTO_DOMAIN_REFRESH_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < AUTO_DOMAIN_REFRESH_COOLDOWN_MS
-        || LAST_AUTO_DOMAIN_REFRESH_MS
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return false;
-    }
-
-    reset_http_client();
-    match fetch_api_domain_list().await {
-        Ok(list) if !list.is_empty() => match update_api_domain_cache(list) {
-            Ok(()) => true,
-            Err(e) => {
-                logl!("[tauri][api] auto domain cache update failed: {e}");
-                false
-            }
-        },
-        Ok(_) => false,
-        Err(e) => {
-            logl!("[tauri][api] auto domain refresh failed: {e}");
-            false
-        }
-    }
+    refresh_domains(true).await
 }
 
 fn is_auth_expired_api_error(api_code: i64, msg: &str) -> bool {
@@ -2630,7 +2391,7 @@ fn api_error(status: reqwest::StatusCode, api_code: i64, msg: impl AsRef<str>) -
 mod tests {
     use super::*;
 
-    static HTTP_CLIENT_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static HTTP_CLIENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestCacheDir(std::path::PathBuf);
 
@@ -2826,6 +2587,7 @@ mod tests {
 
     #[test]
     fn cancelling_in_flight_future_wakes_it_and_drops_the_work() {
+        let _guard = HTTP_CLIENT_TEST_LOCK.lock().unwrap();
         let registry = CancelRegistry::default();
         let token = registry.token_for("read");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2836,7 +2598,7 @@ mod tests {
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (work_tx, work_rx) = tokio::sync::oneshot::channel::<()>();
             let task = tokio::spawn(async move {
-                run_with_cancel(Some(&token), async move {
+                network::Snapshot::new().run_with_cancel(Some(&token), async move {
                     started_tx.send(()).unwrap();
                     work_rx.await.unwrap();
                 })
@@ -2852,7 +2614,7 @@ mod tests {
                 .await
                 .expect("cancellation did not wake pending work")
                 .unwrap();
-            assert_eq!(result, Err("cancelled".to_string()));
+            assert_eq!(result, Err(network::Interrupted::Cancelled));
             assert!(work_tx.is_closed());
         });
     }
@@ -2865,11 +2627,12 @@ mod tests {
         let work = std::future::poll_fn(|_| -> std::task::Poll<()> {
             panic!("pre-cancelled work was polled");
         });
-        let mut result = std::pin::pin!(run_with_cancel(Some(&token), work));
+        let mut snapshot = network::Snapshot::new();
+        let mut result = std::pin::pin!(snapshot.run_with_cancel(Some(&token), work));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert_eq!(
             result.as_mut().poll(&mut context),
-            std::task::Poll::Ready(Err("cancelled".to_string()))
+            std::task::Poll::Ready(Err(network::Interrupted::Cancelled))
         );
     }
 
@@ -3075,7 +2838,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let proxy = format!("http://{}", listener.local_addr().unwrap());
             let original_proxy = config_state().lock().unwrap().socks_proxy.replace(proxy);
-            let clients = [http_client(), http_client()];
+            let clients = [Pool::Read.client(), Pool::Read.client()];
             config_state().lock().unwrap().socks_proxy = original_proxy;
 
             let server = tokio::spawn(async move {
@@ -3116,14 +2879,14 @@ mod tests {
     #[test]
     fn reset_http_client_clears_cache_until_next_request() {
         let _guard = HTTP_CLIENT_TEST_LOCK.lock().unwrap();
-        http_client().unwrap();
-        let cache = HTTP_CLIENT_CACHE.get().unwrap();
+        Pool::Read.client().unwrap();
+        let cache = &network::API_READ_CLIENT_CACHE;
         assert!(cache.lock().unwrap().is_some());
 
-        reset_http_client();
+        reset_network();
         assert!(cache.lock().unwrap().is_none());
 
-        http_client().unwrap();
+        Pool::Read.client().unwrap();
         assert!(cache.lock().unwrap().is_some());
     }
 
@@ -3182,164 +2945,6 @@ mod tests {
     }
 }
 
-async fn request_api<T>(
-    operation: &str,
-    build_request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
-    mut session_cookies: Option<&mut HashMap<String, String>>,
-    handle_response: impl Fn(&str, ApiEnvelope, i64) -> Result<(T, bool), String>,
-) -> Result<T, String> {
-    let token_secret =
-        std::env::var("JM_APP_TOKEN_SECRET").unwrap_or_else(|_| JM_APP_TOKEN_SECRET_DEFAULT.into());
-    let mut last_err = None;
-    let mut empty_fallback = None;
-    // A write may have committed even when its response never reached us.
-    let mutation = operation.starts_with("POST ");
-    let mut sent = false;
-
-    for pass in 0..2 {
-        let mut client = http_client()?;
-        let candidates = api_base_candidates();
-
-        for (pos, base) in candidates.iter().enumerate() {
-            if mutation && sent { break; }
-            sent = true;
-            let has_next = pos + 1 < candidates.len();
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| format!("system time error: {e}"))?
-                .as_secs() as i64;
-            let token = md5_hex(&format!("{ts}{token_secret}"));
-            let started = Instant::now();
-            let resp = match build_request(&client, base)
-                .header("tokenparam", format!("{ts},{JM_HEADER_VER}"))
-                .header("token", token)
-                .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43")
-                .header("accept-encoding", "identity")
-                .header("version", JM_APP_VERSION)
-                .send()
-                .await
-            {
-                Ok(resp) => resp,
-                Err(e) => {
-                    route_health::record(base, started, false);
-                    reset_http_client();
-                    let msg = format!("request failed: {}", format_reqwest_error(&e));
-                    if !should_retry_error(&e) {
-                        return Err(msg);
-                    }
-                    logl!("[tauri][api] {operation} base={base} err={msg}");
-                    last_err = Some(msg);
-                    if has_next {
-                        client = http_client()?;
-                        continue;
-                    }
-                    break;
-                }
-            };
-
-            let status = resp.status();
-            if !status.is_success() && should_retry_status(status) {
-                route_health::record(base, started, false);
-                last_err = Some(format!(
-                    "HTTP {}（服务暂时不可用，请稍后重试）",
-                    status.as_u16()
-                ));
-                logl!("[tauri][api] {operation} base={base} status={status}");
-                continue;
-            }
-
-            let cookies = session_cookies.is_some().then(|| {
-                resp.cookies()
-                    .map(|c| (c.name().to_string(), c.value().to_string()))
-                    .collect()
-            });
-            let body_bytes = match resp.bytes().await {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    route_health::record(base, started, false);
-                    reset_http_client();
-                    let msg = format!("failed reading response body: {}", format_reqwest_error(&e));
-                    logl!("[tauri][api] {operation} base={base} err={msg}");
-                    last_err = Some(msg);
-                    if has_next {
-                        client = http_client()?;
-                        continue;
-                    }
-                    break;
-                }
-            };
-
-            let parsed = match serde_json::from_slice::<ApiEnvelope>(&body_bytes) {
-                Ok(env) if env.code != 200 || status == reqwest::StatusCode::UNAUTHORIZED => {
-                    let msg = if !env.error_msg.is_empty() {
-                        env.error_msg
-                    } else if !env.message.is_empty() {
-                        env.message
-                    } else {
-                        format!("request failed, code={}, http_status={status}", env.code)
-                    };
-                    logl!(
-                        "[tauri][api] {operation} base={base} status={status} api_code={} msg={msg:?}",
-                        env.code
-                    );
-                    return Err(api_error(status, env.code, msg));
-                }
-                parsed => parsed,
-            };
-
-            let preview = String::from_utf8_lossy(&body_bytes)
-                .chars()
-                .take(300)
-                .collect::<String>();
-            if should_retry_body(&preview) {
-                route_health::record(base, started, false);
-                let msg = "body indicates invalid domain";
-                logl!("[tauri][api] {operation} base={base} status={status} err={msg}");
-                last_err = Some(msg.to_string());
-                continue;
-            }
-
-            let env = match parsed {
-                Ok(env) => env,
-                Err(e) => {
-                    route_health::record(base, started, false);
-                    let msg = if !status.is_success() {
-                        format!("HTTP {}（接口响应异常）", status.as_u16())
-                    } else {
-                        format!("invalid json response: {e}")
-                    };
-                    logl!("[tauri][api] {operation} base={base} status={status} err={msg}");
-                    last_err = Some(msg);
-                    continue;
-                }
-            };
-
-            let (response, accepted) = handle_response(base, env, ts)?;
-            if accepted { route_health::record(base, started, true); }
-            if !accepted {
-                empty_fallback.get_or_insert(response);
-                logl!("[tauri][api] {operation} base={base} returned an empty chapter");
-                continue;
-            }
-
-            if let (Some(target), Some(cookies)) = (session_cookies.as_deref_mut(), cookies) {
-                *target = cookies;
-            }
-            return Ok(response);
-        }
-
-        if mutation || pass != 0 || !maybe_refresh_domains_after_all_failed().await {
-            break;
-        }
-    }
-
-    if let Some(err) = last_err {
-        if mutation { return Err(format!("提交结果未知，请刷新核对后再操作（{err}）")); }
-        return Err(err);
-    }
-    empty_fallback.ok_or_else(|| "request failed".to_string())
-}
-
 async fn request_api_json(
     operation: &str,
     cookies: &HashMap<String, String>,
@@ -3356,24 +2961,11 @@ async fn request_api_json_with_validator(
 ) -> Result<serde_json::Value, String> {
     let cookie = cookie_header(cookies);
     request_api(
-        operation,
+        RequestKind::Read, operation,
         |client, base| build_request(client, base).header(reqwest::header::COOKIE, cookie.as_str()),
-        None,
-        |base, env, ts| {
-            let encrypted = env
-                .data
-                .as_str()
-                .ok_or_else(|| format!("unexpected data type: {}", env.data))?;
-            let decrypted = decode_resp_data(encrypted, ts)?;
-            if is_valid.is_none() {
-                remember_api_base(base);
-            }
-            let json = serde_json::from_str(&decrypted)
-                .map_err(|e| format!("parse decrypted json failed: {e}"))?;
+        |env, ts, _| {
+            let json = api_transport::payload(env, ts)?;
             let accepted = is_valid.is_none_or(|validate| validate(&json));
-            if is_valid.is_some() && accepted {
-                remember_api_base(base);
-            }
             Ok((json, accepted))
         },
     )
@@ -3416,15 +3008,13 @@ async fn api_post_encrypted(
     form: &[(&str, &str)],
     cookies: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    request_api_json(&format!("POST {path}"), &cookies, |client, base| {
-        let url = format!(
-            "{}/{}",
-            base.trim_end_matches('/'),
-            path.trim_start_matches('/')
-        );
-        client.post(url).form(form)
-    })
-    .await
+    let cookie = cookie_header(&cookies);
+    request_api(
+        RequestKind::Mutation, path,
+        |client, base| client.post(format!("{}/{}", base, path.trim_start_matches('/')))
+            .form(form).header(reqwest::header::COOKIE, cookie.as_str()),
+        |env, ts, _| Ok((api_transport::payload(env, ts)?, true)),
+    ).await
 }
 
 fn enrich_login_cookies(
@@ -3450,9 +3040,8 @@ fn enrich_login_cookies(
 
 #[tauri::command]
 async fn login(username: String, password: String) -> Result<LoginResult, String> {
-    let mut cookies = HashMap::new();
-    let (base, env, ts) = request_api(
-        "login",
+    request_api(
+        RequestKind::Login, "login",
         |client, base| {
             client
                 .post(format!("{}/login", base.trim_end_matches('/')))
@@ -3461,25 +3050,14 @@ async fn login(username: String, password: String) -> Result<LoginResult, String
                     ("password", password.as_str()),
                 ])
         },
-        Some(&mut cookies),
-        |base, env, ts| Ok(((base.to_string(), env, ts), true)),
-    )
-    .await?;
-
-    let data_b64 = env
-        .data
-        .as_str()
-        .ok_or_else(|| "missing response data".to_string())?;
-    let decrypted = decode_resp_data(data_b64, ts)?;
-    let payload =
-        serde_json::from_str(&decrypted).map_err(|e| format!("parse user data failed: {e}"))?;
-    enrich_login_cookies(&mut cookies, &payload)?;
-    let user: ApiUserInfo =
-        serde_json::from_value(payload).map_err(|e| format!("parse user data failed: {e}"))?;
-
-    remember_api_base(&base);
-
-    Ok(LoginResult { user, cookies })
+        |env, ts, mut cookies| {
+            let payload = api_transport::payload(env, ts)?;
+            enrich_login_cookies(&mut cookies, &payload)?;
+            let user: ApiUserInfo = serde_json::from_value(payload)
+                .map_err(|e| format!("parse user data failed: {e}"))?;
+            Ok((LoginResult { user, cookies }, true))
+        },
+    ).await
 }
 
 #[tauri::command]
@@ -4036,40 +3614,9 @@ async fn api_cover_cache(url: String, app: tauri::AppHandle) -> Result<String, S
 
     if out_path.is_file() { let _ = std::fs::remove_file(&out_path); }
     std::fs::create_dir_all(&cover_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let mut last_err = None::<String>;
-    for attempt in 0..2 {
-        let client = http_client()?;
-        let resp = client
-            .get(&url)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await;
-        let bytes = match resp {
-            Ok(resp) if resp.status().is_success() => resp.bytes().await.map_err(|e| {
-                reset_http_client();
-                format!("read body failed: {}", format_reqwest_error(&e))
-            }),
-            Ok(resp) => Err(format!("http status {}", resp.status().as_u16())),
-            Err(e) => {
-                if should_retry_error(&e) {
-                    reset_http_client();
-                }
-                Err(format!("request failed: {}", format_reqwest_error(&e)))
-            }
-        };
-        match bytes {
-            Ok(bytes) => {
-                write_cached_cover(&out_path, &bytes)?;
-                return Ok(out_path.to_string_lossy().to_string());
-            }
-            Err(e) => last_err = Some(e),
-        }
-        if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+    let bytes = download_image(&url, None, true).await?;
+    write_cached_cover(&out_path, &bytes)?;
+    Ok(out_path.to_string_lossy().to_string())
 }
 
 fn write_cached_cover(out_path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
@@ -4258,100 +3805,7 @@ fn parse_scramble_id(text: &str) -> Option<i64> {
 
 #[tauri::command]
 async fn api_chapter_scramble_id(id: String) -> Result<i64, String> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("system time error: {e}"))?
-        .as_secs() as i64;
-
-    let token_secret = std::env::var("JM_APP_TOKEN_SECRET_2")
-        .unwrap_or_else(|_| JM_APP_TOKEN_SECRET_2_DEFAULT.into());
-    let token = md5_hex(&format!("{ts}{token_secret}"));
-    let tokenparam = format!("{ts},{JM_HEADER_VER}");
-
-    let candidates = api_base_candidates();
-    let mut last_err = None;
-
-    for base in &candidates {
-        let client = http_client()?;
-        let url = format!(
-            "{}/chapter_view_template/?id={}&mode=vertical&page=0&app_img_shunt=NaN",
-            base.trim_end_matches('/'),
-            id
-        );
-
-        let resp = match client
-            .get(&url)
-            .header("tokenparam", tokenparam.clone())
-            .header("token", token.clone())
-            .header(
-                "user-agent",
-                "Mozilla/5.0 (Linux; Android 7.1.2; DT1901A Build/N2G47O; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/86.0.4240.198 Mobile Safari/537.36",
-            )
-            .header("accept-encoding", "identity")
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                reset_http_client();
-                let msg = format!("request failed: {}", format_reqwest_error(&e));
-                if !should_retry_error(&e) {
-                    return Err(msg);
-                }
-                logl!("[tauri][chapter_scramble] base={base} err={msg}");
-                last_err = Some(msg);
-                continue;
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() && should_retry_status(status) {
-            last_err = Some(format!(
-                "HTTP {}（服务暂时不可用，请稍后重试）",
-                status.as_u16()
-            ));
-            logl!(
-                "[tauri][chapter_scramble] retry base={} status={}",
-                base,
-                status
-            );
-            continue;
-        }
-
-        let text = match resp.text().await {
-            Ok(text) => text,
-            Err(e) => {
-                reset_http_client();
-                let msg = format!("failed reading response text: {}", format_reqwest_error(&e));
-                logl!("[tauri][chapter_scramble] base={base} err={msg}");
-                last_err = Some(msg);
-                continue;
-            }
-        };
-
-        if !status.is_success() {
-            return Err(format!(
-                "http error: {}, body_preview={:?}",
-                status,
-                &text.chars().take(200).collect::<String>()
-            ));
-        }
-
-        if let Some(v) = parse_scramble_id(&text) {
-            remember_api_base(base);
-            return Ok(v);
-        }
-
-        logl!(
-            "[tauri][chapter_scramble] failed parse scramble_id base={:?} body_preview={:?}",
-            base,
-            text.chars().take(300).collect::<String>()
-        );
-        remember_api_base(base);
-        return Ok(paths::SCRAMBLE_220980);
-    }
-
-    Err(last_err.unwrap_or_else(|| "request failed".to_string()))
+    api_transport::scramble_id(&id).await
 }
 
 #[tauri::command]
@@ -4537,29 +3991,7 @@ async fn api_image_descramble(url: String, num: i64) -> Result<ImagePayload, Str
     let started = Instant::now();
     logd!("[tauri][img] start url={:?} num={}", url, num);
 
-    let client = http_client()?;
-    let resp = client
-        .get(&url)
-        .header("accept-encoding", "identity")
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        logd!(
-            "[tauri][img] http_error status={} url={:?} cost_ms={}",
-            status,
-            url,
-            started.elapsed().as_millis()
-        );
-        return Err(format!("image http error: {status}"));
-    }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("read image failed: {e}"))?;
+    let bytes = download_image(&url, None, false).await?;
 
     let (out, fmt) = descramble_image_bytes(&bytes, num)?;
     let mime = mime_from_format(fmt).to_string();
@@ -4655,32 +4087,7 @@ async fn api_image_descramble_file(
         }
     }
 
-    let client = http_client()?;
-    let resp = run_with_cancel(
-        token.as_ref(),
-        client
-            .get(&url)
-            .header("accept-encoding", "identity")
-            .send(),
-    )
-    .await?
-    .map_err(|e| format!("request failed: {e}"))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        logd!(
-            "[tauri][imgfile] http_error status={} url={:?} cost_ms={}",
-            status,
-            url,
-            started.elapsed().as_millis()
-        );
-        return Err(format!("image http error: {status}"));
-    }
-
-    let bytes = run_with_cancel(token.as_ref(), resp.bytes())
-        .await?
-        .map_err(|e| format!("read image failed: {e}"))?;
-
+    let bytes = download_image(&url, token.as_ref(), false).await?;
     if token.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err("cancelled".to_string());
     }
@@ -4893,21 +4300,7 @@ fn emit_export_progress(app: &tauri::AppHandle, ev: ExportProgressEvent) {
 
 /// Downloads one image and undoes the album's scrambling.
 async fn fetch_descrambled_image(url: &str, num: i64) -> Result<(Vec<u8>, ImageFormat), String> {
-    let client = http_client()?;
-    let resp = client
-        .get(url)
-        .header("accept-encoding", "identity")
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("image http error: {status}"));
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("read image failed: {e}"))?;
+    let bytes = download_image(url, None, false).await?;
     let num = if num <= 1 { 1 } else { num };
     descramble_image_bytes(&bytes, num)
 }
@@ -5089,7 +4482,7 @@ async fn api_export_album(
         }
         let scramble_id = api_chapter_scramble_id(chapter_id.clone())
             .await
-            .unwrap_or(220980);
+            .unwrap_or(paths::SCRAMBLE_220980);
         let nums = api_segmentation_nums(chapter_id.clone(), scramble_id, names)
             .await
             .unwrap_or_else(|_| vec![1; urls.len()]);
@@ -5350,18 +4743,8 @@ pub fn run() {
                 std::thread::sleep(Duration::from_secs(600));
             });
             tauri::async_runtime::spawn(async {
-                match fetch_api_domain_list().await {
-                    Ok(list) => {
-                        let count = list.len();
-                        if let Err(e) = update_api_domain_cache(list) {
-                            logl!("[tauri][api] update api domain cache failed: {e}");
-                        } else {
-                            logl!("[tauri][api] api domain cache updated: {count}");
-                        }
-                    }
-                    Err(e) => {
-                        logl!("[tauri][api] fetch api domain list failed: {e}");
-                    }
+                if let Err(e) = refresh_domains(false).await {
+                    logl!("[tauri][api] fetch api domain list failed: {e}");
                 }
             });
             Ok(())
@@ -5407,8 +4790,7 @@ pub fn run() {
             api_verify_mail,
             api_api_base_current,
             api_api_base_list,
-            api_api_base_select,
-            api_api_base_latency,
+            api_network_reset,
             api_api_domain_fetch,
             api_category_search,
             api_cover_cache,

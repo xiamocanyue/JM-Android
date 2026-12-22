@@ -14,6 +14,7 @@ import {
 import type { LoginResult, Session } from "../auth/session";
 import { saveSession } from "../auth/session";
 import { savedPassword, storePassword } from "../auth/secrets";
+import { emitNetworkRecovered, NETWORK_RECOVERED_EVENT } from "../platform/networkRecovery";
 
 type TabKey = "login" | "register" | "verify" | "proxy";
 
@@ -239,7 +240,7 @@ function LoginTab(props: { onLoggedIn: (session: Session) => void }) {
     >
       <div className="flex items-start gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-xs leading-5 text-zinc-600">
         <WifiOff className="mt-0.5 h-3.5 w-3.5 flex-none text-zinc-500" />
-        <span>如果无法连接或看图，请切换到「分流」选择其他线路。</span>
+        <span>线路会自动选择。如果无法连接或看图，请检查网络或前往「分流」测试代理连接。</span>
       </div>
 
       {loginFeedback ? (
@@ -720,20 +721,12 @@ function VerifyTab() {
 }
 
 function ProxyTab() {
-  const [proxyMode, setProxyMode] = useState<"none" | "http" | "socks" | "system">(
-    "none",
-  );
-  const [httpProxy, setHttpProxy] = useState("");
   const [socksProxy, setSocksProxy] = useState("");
-  const [httpsEnabled, setHttpsEnabled] = useState(true);
-  const [useRegisterProxy, setUseRegisterProxy] = useState(false);
-  const [ua, setUa] = useState("");
   const [proxyLoading, setProxyLoading] = useState(false);
   const [proxyMsg, setProxyMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [apiBase, setApiBase] = useState("");
   const [apiBaseList, setApiBaseList] = useState<string[]>([]);
-  const [apiLatency, setApiLatency] = useState<Record<string, string>>({});
-  const [apiLatencyLoading, setApiLatencyLoading] = useState(false);
+  const [apiDomainRefreshing, setApiDomainRefreshing] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -760,7 +753,7 @@ function ProxyTab() {
 
   useEffect(() => {
     let cancelled = false;
-    const run = async () => {
+    const loadBases = async () => {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const current = await invoke<string>("api_api_base_current");
@@ -775,67 +768,90 @@ function ProxyTab() {
         }
       }
     };
-    void run();
+    void loadBases();
+    const onRecovered = () => void loadBases();
+    window.addEventListener(NETWORK_RECOVERED_EVENT, onRecovered);
     return () => {
       cancelled = true;
+      window.removeEventListener(NETWORK_RECOVERED_EVENT, onRecovered);
     };
   }, []);
 
-  const randomizeUa = useCallback(() => {
-    const seed = Math.random().toString(16).slice(2, 10);
-    setUa(`Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (${seed})`);
+  const refreshDomains = useCallback(async () => {
+    setApiDomainRefreshing(true);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const list = await invoke<string[]>("api_api_domain_fetch");
+      const current = await invoke<string>("api_api_base_current");
+      setApiBase(current);
+      setApiBaseList(Array.isArray(list) ? list : []);
+      setProxyMsg({ ok: true, text: `已更新域名列表（${Array.isArray(list) ? list.length : 0}）` });
+      window.setTimeout(() => setProxyMsg(null), 1800);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setProxyMsg({ ok: false, text: `更新域名失败：${msg}` });
+      window.setTimeout(() => setProxyMsg(null), 2500);
+    } finally {
+      setApiDomainRefreshing(false);
+    }
   }, []);
 
   return (
-    <div className="max-h-[230px] overflow-y-auto pr-1">
+    <div className="max-h-[320px] overflow-y-auto pr-1">
       <div className="flex flex-col gap-3">
-        <label className="flex items-center gap-2 text-sm text-zinc-800">
-          <input
-            type="radio"
-            name="proxyMode"
-            checked={proxyMode === "none"}
-            onChange={() => setProxyMode("none")}
-          />
-          无代理
-        </label>
-
         <div className="flex flex-col gap-2 rounded-md border border-zinc-200 p-3">
-          <label className="flex items-center gap-2 text-sm text-zinc-800">
-            <input
-              type="radio"
-              name="proxyMode"
-              checked={proxyMode === "http"}
-              onChange={() => setProxyMode("http")}
-            />
-            <span className="min-w-[90px]">HTTP代理</span>
-          </label>
-          <Field label="代理地址">
-            <TextInput
-              value={httpProxy}
-              onChange={(e) => setHttpProxy(e.currentTarget.value)}
-              placeholder="http://127.0.0.1:10809"
-            />
-          </Field>
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-sm font-medium text-zinc-800">API 线路（自动选择）</div>
+            <button
+              type="button"
+              className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-60"
+              disabled={apiDomainRefreshing}
+              onClick={() => void refreshDomains()}
+            >
+              {apiDomainRefreshing ? "更新中..." : "更新域名列表"}
+            </button>
+          </div>
+          <div className="text-xs text-zinc-500">
+            系统会根据网络状况自动选择可用线路，当前线路异常时将自动切换。
+          </div>
+          <div className="flex flex-col gap-1 text-xs">
+            {apiBaseList.length ? (
+              apiBaseList.map((base) => {
+                const active = Boolean(apiBase) && base === apiBase;
+                return (
+                  <div
+                    key={base}
+                    className={`flex items-center justify-between gap-2 rounded px-1.5 py-0.5 ${
+                      active ? "text-emerald-600" : "text-zinc-700"
+                    }`}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{base}</span>
+                    {active ? <span className="shrink-0 text-[10px]">当前 · 自动</span> : null}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="text-center text-xs text-zinc-500">暂无可用域名</div>
+            )}
+          </div>
         </div>
 
+        <Divider />
+
         <div className="flex flex-col gap-2 rounded-md border border-zinc-200 p-3">
-          <label className="flex items-center gap-2 text-sm text-zinc-800">
-            <input
-              type="radio"
-              name="proxyMode"
-              checked={proxyMode === "socks"}
-              onChange={() => setProxyMode("socks")}
-            />
-            <span className="min-w-[90px]">Sock5代理</span>
-          </label>
+          <div className="text-sm font-medium text-zinc-800">SOCKS 代理</div>
+          <div className="text-xs text-zinc-500">
+            示例：<span className="font-mono">socks5h://127.0.0.1:1080</span>，留空表示不使用代理。
+          </div>
           <Field label="代理地址">
             <TextInput
               value={socksProxy}
               onChange={(e) => setSocksProxy(e.currentTarget.value)}
-              placeholder="socks5://127.0.0.1:1080"
+              inputMode="url"
+              placeholder="socks5h://127.0.0.1:1080"
             />
           </Field>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
@@ -847,9 +863,16 @@ function ProxyTab() {
                     setProxyMsg(null);
                     const { invoke } = await import("@tauri-apps/api/core");
                     const v = socksProxy.trim();
-                    await invoke("api_config_set_socks_proxy", { proxy: v ? v : null });
-                    setProxyMsg({ ok: true, text: "已保存（下次请求生效）" });
-                    window.setTimeout(() => setProxyMsg(null), 1500);
+                    const changed = await invoke<boolean>("api_config_set_socks_proxy", {
+                      proxy: v ? v : null,
+                    });
+                    if (changed) {
+                      emitNetworkRecovered("proxy");
+                      setProxyMsg({ ok: true, text: "已保存并立即生效" });
+                    } else {
+                      setProxyMsg({ ok: true, text: "代理配置未变化" });
+                    }
+                    window.setTimeout(() => setProxyMsg(null), 1800);
                   } catch (e) {
                     const msg = e instanceof Error ? e.message : String(e);
                     setProxyMsg({ ok: false, text: `保存失败：${msg}` });
@@ -880,10 +903,10 @@ function ProxyTab() {
                     const { invoke } = await import("@tauri-apps/api/core");
                     const result = await invoke<string>("api_proxy_check", { proxy: v });
                     setProxyMsg({ ok: true, text: result });
-                    window.setTimeout(() => setProxyMsg(null), 2000);
+                    window.setTimeout(() => setProxyMsg(null), 2500);
                   } catch (e) {
                     const msg = e instanceof Error ? e.message : String(e);
-                    setProxyMsg({ ok: false, text: `验证失败：${msg}` });
+                    setProxyMsg({ ok: false, text: `测试失败：${msg}` });
                     window.setTimeout(() => setProxyMsg(null), 2500);
                   } finally {
                     setProxyLoading(false);
@@ -891,7 +914,7 @@ function ProxyTab() {
                 })();
               }}
             >
-              验证
+              测试连接
             </button>
             <button
               type="button"
@@ -911,126 +934,6 @@ function ProxyTab() {
               {proxyMsg.text}
             </div>
           ) : null}
-        </div>
-
-        <label className="flex items-center gap-2 text-sm text-zinc-800">
-          <input
-            type="radio"
-            name="proxyMode"
-            checked={proxyMode === "system"}
-            onChange={() => setProxyMode("system")}
-          />
-          使用系统代理
-          <span className="ml-2 text-sm text-red-600">未检测到系统代理</span>
-        </label>
-
-        <Divider />
-
-        <label className="flex items-center gap-2 text-sm text-zinc-800">
-          <input
-            type="checkbox"
-            checked={httpsEnabled}
-            onChange={(e) => setHttpsEnabled(e.currentTarget.checked)}
-          />
-          启用Https（如果出现连接被重置，建议关闭试试）
-        </label>
-
-        <label className="flex items-center gap-2 text-sm text-zinc-800">
-          <input
-            type="checkbox"
-            checked={useRegisterProxy}
-            onChange={(e) => setUseRegisterProxy(e.currentTarget.checked)}
-          />
-          使用注册分流（无法注册可尝试开启）
-        </label>
-
-        <div className="flex items-center gap-3">
-          <div className="min-w-[90px] text-sm text-zinc-800">UA设置:</div>
-          <button
-            type="button"
-            className="h-10 rounded-pill border border-zinc-300 px-3.5 text-[13px] font-medium text-zinc-900 hover:bg-zinc-50"
-            onClick={randomizeUa}
-          >
-            随机生成
-          </button>
-        </div>
-        <TextInput value={ua} onChange={(e) => setUa(e.currentTarget.value)} />
-
-        <Divider />
-
-        <div className="flex flex-col gap-2 text-sm">
-          <div className="font-medium text-zinc-700">API Domain List</div>
-          <div className="grid grid-cols-[1fr_80px] items-center gap-x-4 gap-y-2 text-xs">
-            <div className="text-zinc-600">域名</div>
-            <div className="text-center text-zinc-600">延迟</div>
-
-            {apiBaseList.length ? (
-              apiBaseList.map((base) => {
-                const active = apiBase && base === apiBase;
-                return (
-                  <div key={base} className="contents">
-                    <div
-                      className={`truncate ${
-                        active ? "text-emerald-600" : "text-zinc-700"
-                      }`}
-                    >
-                      {base}
-                      {active ? <span className="ml-1">当前</span> : null}
-                    </div>
-                    <div className="text-center text-zinc-500">
-                      {apiLatency[base] ?? "—"}
-                    </div>
-                  </div>
-                );
-              })
-            ) : (
-              <div className="col-span-2 text-center text-xs text-zinc-500">
-                暂无可用分流
-              </div>
-            )}
-          </div>
-          <button
-            type="button"
-            className="h-8 self-start rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-60"
-            disabled={apiLatencyLoading || apiBaseList.length === 0}
-            onClick={() => {
-              void (async () => {
-                try {
-                  setApiLatencyLoading(true);
-                  const { invoke } = await import("@tauri-apps/api/core");
-                  const result = await invoke<
-                    Array<{ base: string; ms: number; ok: boolean; status?: number | null }>
-                  >("api_api_base_latency");
-                  const next: Record<string, string> = {};
-                  for (const item of result ?? []) {
-                    if (!item?.base) continue;
-                    next[item.base] = item.ok ? `${item.ms}ms` : "失败";
-                  }
-                  setApiLatency(next);
-                } catch {
-                  setApiLatency({});
-                } finally {
-                  setApiLatencyLoading(false);
-                }
-              })();
-            }}
-          >
-            {apiLatencyLoading ? (
-              <span className="flex items-center gap-1">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                测速中...
-              </span>
-            ) : (
-              "测速"
-            )}
-          </button>
-        </div>
-
-        <Divider />
-
-        <div className="flex flex-col gap-2 text-sm">
-          <div className="font-medium text-zinc-700">图片分流</div>
-          <div className="text-xs text-zinc-500">暂未接入分流列表</div>
         </div>
       </div>
     </div>

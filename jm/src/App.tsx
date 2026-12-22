@@ -1,5 +1,6 @@
 import { pauseDownloads } from "./cache/DownloadQueue";
 import { checkIn, completed, dayKey, failureReason, readDaily, recordEvent } from "./auth/daily";
+import { isRouteUnreachableError, stripTransportPrefix } from "./auth/errors";
 import { clearHomeFeeds } from "./cache/homeFeed";
 import { initializeProgress } from "./reading/progress";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -31,6 +32,11 @@ import type { ChapterNavItem, ReadingSource, ReadingTarget, ReadingWork } from "
 import { clearFavoriteRecommendationProfile } from "./recommend/favoriteRecommend";
 import { readStorage, writeStorage } from "./utils/storage";
 import { savedPassword } from "./auth/secrets";
+import {
+  FOREGROUND_RECOVER_EVENT,
+  installNetworkRecoveryScheduler,
+  NETWORK_RECOVERED_EVENT,
+} from "./platform/networkRecovery";
 
 const ComicDetailPage = lazy(() => import("./pages/ComicDetailPage"));
 const ReadingPage = lazy(() => import("./pages/ReadingPage"));
@@ -133,7 +139,7 @@ const SILENT_LOGIN_TIMEOUT_MS = 25_000;
 const SILENT_LOGIN_TIMEOUT_MESSAGE = "自动登录超时，请手动登录";
 
 function credentialsRejected(message: string): boolean {
-  if (/^(?:request failed:|invalid json response|HTTP(?:_STATUS=| )5\d\d\b)/i.test(message)) return false;
+  if (/^(?:(?:ROUTE_UNREACHABLE|SUBMIT_UNKNOWN):\s*)?(?:request failed:|invalid json response|HTTP(?:_STATUS=| )5\d\d\b)/i.test(message)) return false;
   return /(?:用户名|用戶名|使用者名稱|[帳账帐][號号]|帳戶|密码|密碼|帳密).{0,16}(?:错误|錯誤|不正确|不正確|不符|不存在|无效|無效)/.test(message)
     || /(?:invalid|incorrect|wrong)\s+(?:username|user name|password|credentials)|(?:username|user name|password|credentials)\s+(?:(?:is|are)\s+)?(?:invalid|incorrect|wrong)|(?:user|account)\s+(?:not found|does not exist)/i.test(message);
 }
@@ -558,13 +564,16 @@ function AppRoutes() {
   const retryLogin = useRef(false);
   const waitingForVault = useRef(false);
   const startupLoginTriedRef = useRef(false);
-  const silentLoginAttemptsRef = useRef<number[]>([]);
+  const startupRecovery = useRef<"network" | "foreground" | null>(null);
+  const silentLoginAttemptsRef = useRef<Array<{ time: number; network: boolean }>>([]);
   const lastSilentLoginSuccessRef = useRef<number | null>(null);
   const lastAuthExpiredToastRef = useRef<number | null>(null);
   const silentLoginInFlightRef = useRef<Promise<boolean> | null>(null);
   const [startupCheckDone, setStartupCheckDone] = useState(
     () => isAccountSession(session),
   );
+
+  useEffect(() => installNetworkRecoveryScheduler(), []);
 
   const onLoggedIn = useCallback((s: Session) => {
     const previous = sessionRef.current;
@@ -605,7 +614,7 @@ function AppRoutes() {
 
     const now = Date.now();
     const lastSuccess = lastSilentLoginSuccessRef.current;
-    const attempts = silentLoginAttemptsRef.current.filter((time) => now - time < SILENT_LOGIN_WINDOW_MS);
+    const attempts = silentLoginAttemptsRef.current.filter((entry) => now - entry.time < SILENT_LOGIN_WINDOW_MS);
     silentLoginAttemptsRef.current = attempts;
     if ((lastSuccess !== null && now - lastSuccess < SILENT_LOGIN_COOLDOWN_MS) || attempts.length >= MAX_SILENT_LOGIN) {
       onUnavailable?.();
@@ -631,7 +640,8 @@ function AppRoutes() {
       onUnavailable?.();
       return false;
     }
-    attempts.push(now);
+    const attemptEntry = { time: now, network: false };
+    attempts.push(attemptEntry);
 
     const pending = (async () => {
       try {
@@ -663,6 +673,9 @@ function AppRoutes() {
           showToast({ ok: false, text: `自动登录失败：${msg}` });
           onLogout();
         } else {
+          // Login can exhaust its routes on HTTP errors too. Keep those in the rate limit.
+          attemptEntry.network = isRouteUnreachableError(msg) &&
+            /^(?:request failed:|request timed out|failed reading response body:)/i.test(stripTransportPrefix(msg));
           retryLogin.current = true;
           recordEvent("自动登录暂时失败");
           showToast({ok:false,text:"自动登录未完成 · "+failureReason(e)});
@@ -733,9 +746,20 @@ function AppRoutes() {
 
   // A cached session is usable offline. Validate it without blocking local reading.
   useEffect(() => {
-    if (!startupCheckDone) return;
+    if (!startupCheckDone) {
+      // A switch during the first login must survive until its result is known.
+      const network = () => { startupRecovery.current = "network"; };
+      const foreground = () => { startupRecovery.current ??= "foreground"; };
+      window.addEventListener(NETWORK_RECOVERED_EVENT, network);
+      window.addEventListener(FOREGROUND_RECOVER_EVENT, foreground);
+      return () => {
+        window.removeEventListener(NETWORK_RECOVERED_EVENT, network);
+        window.removeEventListener(FOREGROUND_RECOVER_EVENT, foreground);
+      };
+    }
     let stopped = false, running = false, retries = 0;
     let pendingProbe = true;
+    let pendingRecovery: "network" | "foreground" | null = null;
     let lastDay = dayKey();
     let timer = 0;
     const run = async (probe=false) => {
@@ -766,33 +790,58 @@ function AppRoutes() {
       } finally {
         running = false;
         if (retry && probe) pendingProbe = true;
-        if (retry && !stopped && retries < 2) {
+        if (pendingRecovery && !stopped && !document.hidden && sessionRef.current === session) {
+          const next = pendingRecovery;
+          pendingRecovery = null;
+          if (next === "network") {
+            silentLoginAttemptsRef.current = silentLoginAttemptsRef.current.filter((entry) => !entry.network);
+          }
+          clearTimeout(timer);
+          retries = 0;
+          timer = window.setTimeout(() => void run(pendingProbe && !retryLogin.current), 0);
+        } else if (retry && !stopped && retries < 2) {
           clearTimeout(timer);
           timer = window.setTimeout(()=>void run(probe),[6000,30000][retries++]);
         }
       }
     };
-    const wake = () => {
+    const wake = (kind: "network" | "foreground") => {
       if (document.hidden) return;
+      if (kind === "network") {
+        silentLoginAttemptsRef.current = silentLoginAttemptsRef.current.filter((entry) => !entry.network);
+      }
+      if (running) {
+        pendingRecovery = kind === "network" || pendingRecovery === "network" ? "network" : "foreground";
+        return;
+      }
       clearTimeout(timer);
       retries = 0;
       void run(pendingProbe && !retryLogin.current);
     };
+    const onNetworkRecovered = () => wake("network");
+    const onForegroundRecover = () => wake("foreground");
+    const onAutoSignToggle = () => wake("foreground");
     const dateTimer = window.setInterval(()=>{
-      if (dayKey() !== lastDay) { lastDay = dayKey(); wake(); }
+      if (dayKey() !== lastDay) { lastDay = dayKey(); wake("foreground"); }
     },30000);
-    window.addEventListener("online",wake);
-    window.addEventListener("jm:auto-sign",wake);
-    document.addEventListener("visibilitychange",wake);
-    // Let the first feed and its visible covers start before the daily check.
-    timer = window.setTimeout(()=>void run(true), 1800);
+    window.addEventListener(NETWORK_RECOVERED_EVENT, onNetworkRecovered);
+    window.addEventListener(FOREGROUND_RECOVER_EVENT, onForegroundRecover);
+    window.addEventListener("jm:auto-sign", onAutoSignToggle);
+    const missed = startupRecovery.current;
+    startupRecovery.current = null;
+    if (missed && retryLogin.current) {
+      wake(missed);
+    } else {
+      // Let the first feed and its visible covers start before the daily check.
+      timer = window.setTimeout(()=>void run(true), 1800);
+    }
     return ()=>{
       stopped = true;
       clearTimeout(timer);
       clearInterval(dateTimer);
-      window.removeEventListener("online",wake);
-      window.removeEventListener("jm:auto-sign",wake);
-      document.removeEventListener("visibilitychange",wake);
+      window.removeEventListener(NETWORK_RECOVERED_EVENT, onNetworkRecovered);
+      window.removeEventListener(FOREGROUND_RECOVER_EVENT, onForegroundRecover);
+      window.removeEventListener("jm:auto-sign", onAutoSignToggle);
     };
   }, [uid, session, startupCheckDone, showToast, silentReLogin, onAuthExpired]);
 

@@ -50,6 +50,7 @@ import {
   subscribeSettings,
 } from "../settings/userSettings";
 import { hasAndroidShell, registerBackHandler } from "../platform/shell";
+import { emitNetworkRecovered, NETWORK_RECOVERED_EVENT } from "../platform/networkRecovery";
 import { getSharedBooklists, subscribeSharedBooklists } from "../share/sharedLists";
 import { formatHoursText } from "../stats/heatmap";
 import { listDays, summarize } from "../stats/readStats";
@@ -126,11 +127,6 @@ type UpdateDownloadProgressEvent = {
   downloadedBytes: number;
   totalBytes?: number | null;
   percent?: number | null;
-};
-
-type ApiLatencyCell = {
-  text: string;
-  ok: boolean;
 };
 
 type ReadCacheStats = {
@@ -393,13 +389,9 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
   const [socksProxy, setSocksProxy] = useState("");
   const [proxyLoading, setProxyLoading] = useState(false);
   const [proxyMsg, setProxyMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [manualBase, setManualBase] = useState("");
   const [apiBase, setApiBase] = useState("");
   const [apiBaseList, setApiBaseList] = useState<string[]>([]);
-  const [apiLatency, setApiLatency] = useState<Record<string, ApiLatencyCell>>({});
-  const [apiLatencyLoading, setApiLatencyLoading] = useState(false);
   const [apiDomainRefreshing, setApiDomainRefreshing] = useState(false);
-  const [apiBaseSwitching, setApiBaseSwitching] = useState<string | null>(null);
   const [cacheStats, setCacheStats] = useState<ReadCacheStats | null>(null);
   const [cacheMaxMb, setCacheMaxMb] = useState(DEFAULT_CACHE_MAX_MB);
   const [cacheLimitSaving, setCacheLimitSaving] = useState(false);
@@ -482,14 +474,6 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
       const current = await invoke<string>("api_api_base_current");
       setApiBase(current);
       setApiBaseList(Array.isArray(list) ? list : []);
-      setApiLatency((prev) => {
-        const next: Record<string, ApiLatencyCell> = {};
-        for (const base of Array.isArray(list) ? list : []) {
-          const v = prev[base];
-          if (v) next[base] = v;
-        }
-        return next;
-      });
       showToast({ ok: true, text: `已更新域名列表（${Array.isArray(list) ? list.length : 0}）` });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -499,63 +483,14 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
     }
   }, [showToast]);
 
-  const speedTestApiDomainList = useCallback(async () => {
-    if (!apiBaseList.length) return;
-    setApiLatencyLoading(true);
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const result = await invoke<Array<{ base: string; ms: number; ok: boolean; status?: number | null }>>(
-        "api_api_base_latency",
-      );
-      const next: Record<string, ApiLatencyCell> = {};
-      for (const item of result ?? []) {
-        if (!item?.base) continue;
-        if (item.ok) {
-          next[item.base] = { text: `${item.ms}ms`, ok: true };
-        } else if (item.status) {
-          next[item.base] = { text: `HTTP ${item.status}`, ok: false };
-        } else {
-          next[item.base] = { text: "失败", ok: false };
-        }
-      }
-      setApiLatency(next);
-      setApiBase(await invoke<string>("api_api_base_current"));
-    } catch {
-      setApiLatency({});
-    } finally {
-      setApiLatencyLoading(false);
-    }
-  }, [apiBaseList.length]);
-
-  const selectApiBase = useCallback(
-    async (base: string) => {
-      if (base === manualBase) return;
-      setApiBaseSwitching(base);
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const selected = await invoke<string>("api_api_base_select", { base });
-        setApiBase(selected);
-        setManualBase(base);
-        showToast({ ok: true, text: base ? "已优先使用 "+selected : "已恢复自动选线" });
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        showToast({ ok: false, text: `切换失败：${msg}` });
-      } finally {
-        setApiBaseSwitching(null);
-      }
-    },
-    [manualBase, showToast],
-  );
-
   useEffect(() => {
     let cancelled = false;
     const run = async () => {
       try {
         setProxyLoading(true);
         const { invoke } = await import("@tauri-apps/api/core");
-        const cfg = await invoke<{ socksProxy?: string | null; apiBaseSelected?: string }>("api_config_get");
+        const cfg = await invoke<{ socksProxy?: string | null }>("api_config_get");
         if (cancelled) return;
-        setManualBase(cfg?.apiBaseSelected ?? "");
         setSocksProxy(typeof cfg?.socksProxy === "string" ? cfg.socksProxy : "");
       } catch (e) {
         if (cancelled) return;
@@ -573,7 +508,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
 
   useEffect(() => {
     let cancelled = false;
-    const run = async () => {
+    const loadBases = async () => {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const current = await invoke<string>("api_api_base_current");
@@ -588,9 +523,12 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
         }
       }
     };
-    void run();
+    void loadBases();
+    const onRecovered = () => void loadBases();
+    window.addEventListener(NETWORK_RECOVERED_EVENT, onRecovered);
     return () => {
       cancelled = true;
+      window.removeEventListener(NETWORK_RECOVERED_EVENT, onRecovered);
     };
   }, []);
 
@@ -1256,17 +1194,72 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
           </details>
 
           <details className={subDetailsClass}>
-            <SettingsSummary title="网络与代理" subtitle="SOCKS 代理 · API 域名测速" />
+            <SettingsSummary title="网络与代理" subtitle="自动选线 · SOCKS 代理" />
             <div className="divide-y divide-zinc-200 border-t border-zinc-200">
               <section className="p-4">
-                <div className="mb-3 text-sm font-medium text-zinc-900">网络代理</div>
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <div className="text-sm font-medium text-zinc-900">API 线路（自动选择）</div>
+                  <button
+                    type="button"
+                    className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-60"
+                    disabled={apiDomainRefreshing}
+                    onClick={() => void refreshApiDomainList()}
+                  >
+                    {apiDomainRefreshing ? (
+                      <span className="flex items-center gap-1">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        更新中...
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1">
+                        <RefreshCw className="h-3 w-3" />
+                        更新域名列表
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                <div className="space-y-1.5 text-xs">
+                  {apiBaseList.length ? (
+                    apiBaseList.map((base) => {
+                      const active = Boolean(apiBase) && base === apiBase;
+                      return (
+                        <div
+                          key={base}
+                          className={`flex items-center gap-2 rounded-md px-2 py-1 ${
+                            active ? "text-emerald-600" : "text-zinc-700"
+                          }`}
+                          title={base}
+                        >
+                          {active ? (
+                            <Check className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <span className="h-3 w-3 shrink-0 rounded-full border border-zinc-300" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate">{base}</span>
+                          {active ? <span className="shrink-0 text-[10px]">当前 · 自动</span> : null}
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="text-center text-xs text-zinc-500">暂无可用域名</div>
+                  )}
+                </div>
+
+                <p className="mt-3 text-xs text-zinc-500">
+                  系统会根据网络状况自动选择可用线路，当前线路异常或变慢时将自动切换。
+                </p>
+              </section>
+
+              <section className="p-4">
+                <div className="mb-3 text-sm font-medium text-zinc-900">SOCKS 代理</div>
                 <div className="space-y-3">
                   <div className="text-xs text-zinc-500">
-                    SOCKS 代理（示例：<span className="font-mono">socks5://127.0.0.1:1080</span>），留空表示不使用代理。
+                    SOCKS 代理（示例：<span className="font-mono">socks5h://127.0.0.1:1080</span>），留空表示不使用代理。
                   </div>
                   <input
                     className="h-9 w-full rounded-pill border border-zinc-300 px-3.5 text-[13px]"
-                    placeholder="socks5://127.0.0.1:1080"
+                    placeholder="socks5h://127.0.0.1:1080"
                     value={socksProxy}
                     // A URL, not prose: keep Gboard from capitalising or "correcting" it.
                     inputMode="url"
@@ -1275,7 +1268,7 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
                     spellCheck={false}
                     onChange={(e) => setSocksProxy(e.currentTarget.value)}
                   />
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
@@ -1287,9 +1280,16 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
                             setProxyMsg(null);
                             const { invoke } = await import("@tauri-apps/api/core");
                             const v = socksProxy.trim();
-                            await invoke("api_config_set_socks_proxy", { proxy: v ? v : null });
-                            setProxyMsg({ ok: true, text: "已保存（下次请求生效）" });
-                            window.setTimeout(() => setProxyMsg(null), 1500);
+                            const changed = await invoke<boolean>("api_config_set_socks_proxy", {
+                              proxy: v ? v : null,
+                            });
+                            if (changed) {
+                              emitNetworkRecovered("proxy");
+                              setProxyMsg({ ok: true, text: "已保存并立即生效" });
+                            } else {
+                              setProxyMsg({ ok: true, text: "代理配置未变化" });
+                            }
+                            window.setTimeout(() => setProxyMsg(null), 1800);
                           } catch (e) {
                             const msg = e instanceof Error ? e.message : String(e);
                             setProxyMsg({ ok: false, text: `保存失败：${msg}` });
@@ -1301,6 +1301,37 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
                       }}
                     >
                       保存
+                    </button>
+                    <button
+                      type="button"
+                      className="h-9 rounded-pill border border-zinc-300 px-3.5 text-[13px] hover:bg-zinc-50 disabled:opacity-60"
+                      disabled={proxyLoading}
+                      onClick={() => {
+                        void (async () => {
+                          const v = socksProxy.trim();
+                          if (!v) {
+                            setProxyMsg({ ok: false, text: "请先填写 SOCKS 代理地址" });
+                            window.setTimeout(() => setProxyMsg(null), 2000);
+                            return;
+                          }
+                          try {
+                            setProxyLoading(true);
+                            setProxyMsg(null);
+                            const { invoke } = await import("@tauri-apps/api/core");
+                            const result = await invoke<string>("api_proxy_check", { proxy: v });
+                            setProxyMsg({ ok: true, text: result });
+                            window.setTimeout(() => setProxyMsg(null), 2500);
+                          } catch (e) {
+                            const msg = e instanceof Error ? e.message : String(e);
+                            setProxyMsg({ ok: false, text: `测试失败：${msg}` });
+                            window.setTimeout(() => setProxyMsg(null), 2500);
+                          } finally {
+                            setProxyLoading(false);
+                          }
+                        })();
+                      }}
+                    >
+                      测试连接
                     </button>
                     <button
                       type="button"
@@ -1320,96 +1351,6 @@ export default function SettingsPage(props: { session: Session; onLogout: () => 
                       {proxyMsg.text}
                     </div>
                   ) : null}
-                </div>
-              </section>
-
-              <section className="p-4">
-                <div className="mb-3 flex items-center justify-between gap-2">
-                  <div className="text-sm font-medium text-zinc-900">API 域名</div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-60"
-                      disabled={apiDomainRefreshing}
-                      onClick={() => void refreshApiDomainList()}
-                    >
-                      {apiDomainRefreshing ? (
-                        <span className="flex items-center gap-1">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          更新中...
-                        </span>
-                      ) : (
-                        <span className="flex items-center gap-1">
-                          <RefreshCw className="h-3 w-3" />
-                          更新列表
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 hover:bg-zinc-50 disabled:opacity-60"
-                      disabled={apiLatencyLoading || apiDomainRefreshing || apiBaseList.length === 0}
-                      onClick={() => void speedTestApiDomainList()}
-                    >
-                      {apiLatencyLoading ? (
-                        <span className="flex items-center gap-1">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          测速中...
-                        </span>
-                      ) : (
-                        "测速"
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-[1fr_90px] items-center gap-x-4 gap-y-2 text-xs">
-                  <div className="text-zinc-600">域名</div>
-                  <div className="text-center text-zinc-600">上次测速</div>
-                  {apiBaseList.length ? (
-                    apiBaseList.map((base) => {
-                      const active = apiBase && base === apiBase;
-                      const latency = apiLatency[base];
-                      const switching = apiBaseSwitching === base;
-                      return (
-                        <div key={base} className="contents">
-                          <button
-                            type="button"
-                            disabled={base === manualBase || apiDomainRefreshing || apiBaseSwitching != null}
-                            onClick={() => void selectApiBase(base)}
-                            className={`flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-zinc-50 disabled:opacity-60 ${
-                              active ? "text-emerald-600" : "text-zinc-700"
-                            }`}
-                            title={base}
-                          >
-                            {active ? (
-                              <Check className="h-3 w-3 shrink-0" />
-                            ) : (
-                              <span className="h-3 w-3 shrink-0 rounded-full border border-zinc-300" />
-                            )}
-                            <span className="min-w-0 flex-1 truncate">{base}</span>
-                            {switching ? <Loader2 className="h-3 w-3 shrink-0 animate-spin" /> : null}
-                            {active ? <span className="shrink-0 text-[10px]">{manualBase===base?"手选":"自动"}</span> : null}
-                          </button>
-                          <div
-                            className={`text-center ${
-                              latency ? (latency.ok ? "text-zinc-600" : "text-red-600") : "text-zinc-400"
-                            }`}
-                            title={latency?.text ?? ""}
-                          >
-                            {latency?.text ?? "—"}
-                          </div>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div className="col-span-2 text-center text-xs text-zinc-500">暂无可用域名</div>
-                  )}
-                </div>
-
-                <div className="mt-3 flex items-center justify-between gap-3 text-xs text-zinc-500">
-                  <span>{manualBase ? "手选线路优先，读取失败可回退到其他线路。" : "自动选线 · 按近 30 分钟内的响应速度和失败率排序，可点击域名手动指定。"}</span>
-                  {manualBase && <button type="button" className="h-9 shrink-0 text-accent" disabled={apiBaseSwitching!=null} onClick={()=>void selectApiBase("")}>恢复自动</button>}
                 </div>
               </section>
             </div>

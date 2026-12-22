@@ -16,6 +16,7 @@ import type { Session } from "../auth/session";
 import { isAccountSession } from "../auth/session";
 import { checkIn as submitDaily, readDaily, isSignedToday, failureReason, type DailyInfo, type CalendarCell } from "../auth/daily";
 import { isAuthExpiredError, requestErrorText } from "../auth/errors";
+import { FOREGROUND_RECOVER_EVENT, useFailureRecovery } from "../platform/networkRecovery";
 import Button from "../components/Button";
 import Loading from "../components/Loading";
 import { useToast } from "../components/Toast";
@@ -90,33 +91,41 @@ export default function DailyPage(props: {
     () => readDaily(userId, props.onAuthExpired),
     {
       revalidateOnFocus: false,
-      shouldRetryOnError: (error) => !isAuthExpiredError(error),
+      revalidateOnReconnect: false,
+      shouldRetryOnError: false,
     },
   );
+
+  useFailureRecovery({
+    hasFailure: canSignIn && Boolean(dailyError) && !isAuthExpiredError(dailyError),
+    busy: isValidating,
+    onRecover: () => {
+      void mutate();
+    },
+    enableDelayedRetry: true,
+  });
 
   const info: DailyInfo | undefined = useMemo(() => {
     if (!daily) return undefined;
     return daily;
   }, [daily]);
 
-  useEffect(()=>{
+  useEffect(() => {
     if (!canSignIn) return;
-    const today=()=>new Date().toDateString();
-    let last=today();
-    const refresh=()=>{
-      if (document.hidden) return;
-      last=today();
+    const today = () => new Date().toDateString();
+    let last = today();
+    const checkDayRollover = () => {
+      if (document.hidden || last === today()) return;
+      last = today();
       void mutate();
     };
-    const timer=setInterval(()=>{ if(last!==today()) refresh() },30000);
-    document.addEventListener("visibilitychange",refresh);
-    window.addEventListener("online",refresh);
-    return ()=>{
+    const timer = setInterval(checkDayRollover, 30000);
+    window.addEventListener(FOREGROUND_RECOVER_EVENT, checkDayRollover);
+    return () => {
       clearInterval(timer);
-      document.removeEventListener("visibilitychange",refresh);
-      window.removeEventListener("online",refresh);
+      window.removeEventListener(FOREGROUND_RECOVER_EVENT, checkDayRollover);
     };
-  },[canSignIn,mutate]);
+  }, [canSignIn, mutate]);
   const signed = isSignedToday(info);
   const loading = isValidating && !daily;
   // 会话还不能签到时页面处于「等登录」状态，用同一套 loading 外观展示

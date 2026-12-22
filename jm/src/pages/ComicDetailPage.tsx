@@ -5,7 +5,8 @@ import useSWR from "swr";
 import { ArrowLeft, Download, FolderDown, Loader2, MoreHorizontal, X } from "lucide-react";
 
 import { isAccountSession, loadSession, type Session } from "../auth/session";
-import { actionErrorText, isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
+import { actionErrorText, isAuthExpiredError, isSubmitUnknownError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
+import { useFailureRecovery } from "../platform/networkRecovery";
 import { enqueue, useDownloads } from "../cache/DownloadQueue";
 import { favoriteRequestStamp, reconcileFavorite, isKnownFavorite, normalizeFavoriteAid, parseFavoriteFlag, recordFavoriteIds, setFavoriteId, subscribeFavoriteIds } from "../cache/favoriteIds";
 import Button from "../components/Button";
@@ -257,7 +258,6 @@ export default function ComicDetailPage(props: {
   const [favBusyFolderId, setFavBusyFolderId] = useState("");
   const [newFavFolderName, setNewFavFolderName] = useState("");
   const [favCreating, setFavCreating] = useState(false);
-  const [usingOfflineAlbum, setUsingOfflineAlbum] = useState(false);
   const [progress, setProgress] = useState<ReadProgress | null>(() => getReadProgress("jm", props.aid));
   const [comicPageCount, setComicPageCount] = useState<number | null>(null);
   const [comicPageLoading, setComicPageLoading] = useState(false);
@@ -308,15 +308,24 @@ export default function ComicDetailPage(props: {
       if (!result.fromCache && flag !== null) {
         reconcileFavorite(uid, createReadingWork(result.album, props.aid).aliases, flag, stamp);
       }
-      setUsingOfflineAlbum(result.fromCache);
-      return result.album;
+      return result;
     },
     {
       revalidateOnFocus: false,
-      shouldRetryOnError: (error) => !isAuthExpiredError(error),
+      revalidateOnReconnect: false,
+      shouldRetryOnError: false,
     },
   );
-  const album = (albumData as Album) ?? null;
+  const usingOfflineAlbum = albumData?.fromCache === true;
+  useFailureRecovery({
+    hasFailure: (usingOfflineAlbum || Boolean(albumError)) && !isAuthExpiredError(albumError),
+    busy: isValidating,
+    onRecover: () => {
+      void mutate();
+    },
+    enableDelayedRetry: !usingOfflineAlbum,
+  });
+  const album = (albumData?.album as Album) ?? null;
   const readingWork = useMemo(
     () => createReadingWork(album, props.aid),
     [album, props.aid],
@@ -397,12 +406,20 @@ export default function ComicDetailPage(props: {
     {
       keepPreviousData: true,
       revalidateOnFocus: false,
-      shouldRetryOnError: (error) => !isAuthExpiredError(error),
+      revalidateOnReconnect: false,
+      shouldRetryOnError: false,
     },
   );
+  useFailureRecovery({
+    hasFailure: Boolean(commentError) && Boolean(album) && !usingOfflineAlbum && !isAuthExpiredError(commentError),
+    busy: commentValidating,
+    onRecover: () => {
+      void mutateComments();
+    },
+    enableDelayedRetry: true,
+  });
 
   useEffect(() => {
-    setUsingOfflineAlbum(false);
     setProgress(getReadProgress("jm", props.aid));
   }, [props.aid]);
 
@@ -594,7 +611,9 @@ export default function ComicDetailPage(props: {
       }
     }
     favoriteFeedRevision.current += 1;
-    void mutate((current) => current ? { ...current, is_favorite: favorited } : current, { revalidate: false });
+    void mutate((current) => current ? {
+      ...current, album: { ...current.album, is_favorite: favorited },
+    } : current, { revalidate: false });
   }, [album, authorList, favoriteAids, followUid, mutate, rootAid, tags, uid]);
 
   /**
@@ -633,6 +652,12 @@ export default function ComicDetailPage(props: {
           text: wasFavorite ? `已移动到「${folderName}」` : `已收藏到「${folderName}」`,
         });
       } catch (e) {
+        if (isSubmitUnknownError(e)) {
+          favoriteFeedRevision.current += 1;
+          void mutate();
+          showToast({ ok: false, text: "收藏结果未知，正在刷新核对状态" });
+          return;
+        }
         const msg = await actionErrorText(e, props.onAuthExpired);
         showToast({ ok: false, text: `收藏失败：${msg}` });
       } finally {
@@ -657,6 +682,12 @@ export default function ComicDetailPage(props: {
         text: nextFavorite ? "已添加到收藏" : "已取消收藏",
       });
     } catch (e) {
+      if (isSubmitUnknownError(e)) {
+        favoriteFeedRevision.current += 1;
+        void mutate();
+        showToast({ ok: false, text: "收藏状态未确认，正在重新核对…" });
+        return;
+      }
       const msg = await actionErrorText(e, props.onAuthExpired);
       showToast({ ok: false, text: nextFavorite ? `收藏失败：${msg}` : `取消收藏失败：${msg}` });
     } finally {
@@ -923,6 +954,12 @@ export default function ComicDetailPage(props: {
       await Promise.all([mutateComments(), mutate()]);
       showToast({ ok: true, text: "评论已发送" });
     } catch (e) {
+      if (isSubmitUnknownError(e)) {
+        const msg = "评论提交结果未知，请刷新评论区核对后再操作，避免重复发表";
+        setCommentActionError(msg);
+        showToast({ ok: false, text: msg });
+        return;
+      }
       const msg = await actionErrorText(e, props.onAuthExpired);
       setCommentActionError(msg);
       showToast({ ok: false, text: `发表评论失败：${msg}` });

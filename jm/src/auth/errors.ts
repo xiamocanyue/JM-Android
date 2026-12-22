@@ -12,9 +12,26 @@ export function isAuthExpiredError(e: unknown): boolean {
 
 export const AUTH_EXPIRED_MESSAGE = "登录已过期，请重新登录";
 
+export function isRouteUnreachableError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /^\s*(?:Error:\s*)?ROUTE_UNREACHABLE:/i.test(msg);
+}
+
+export function isSubmitUnknownError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /^\s*(?:Error:\s*)?SUBMIT_UNKNOWN:/i.test(msg);
+}
+
+export function stripTransportPrefix(msg: string): string {
+  return msg.replace(/^\s*(?:Error:\s*)?(?:ROUTE_UNREACHABLE|SUBMIT_UNKNOWN):\s*/i, "").trim();
+}
+
 export function requestErrorText(error: unknown): string {
   if (isAuthExpiredError(error)) return AUTH_EXPIRED_MESSAGE;
-  return error instanceof Error ? error.message : String(error);
+  const raw = error instanceof Error ? error.message : String(error);
+  if (isSubmitUnknownError(error)) return stripTransportPrefix(raw) || "提交结果未知，请刷新核对后再操作";
+  if (isRouteUnreachableError(error)) return stripTransportPrefix(raw) || "网络连接失败";
+  return raw;
 }
 
 export async function actionErrorText(error: unknown, onAuthExpired: () => Promise<boolean>): Promise<string> {

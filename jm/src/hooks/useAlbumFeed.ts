@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { isAuthExpiredError, refreshSessionForRetry, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import { loadSession } from "../auth/session";
+import { useFailureRecovery } from "../platform/networkRecovery";
 
 export type AlbumEntry = {
   aid: string;
@@ -193,7 +194,19 @@ export function useAlbumFeed(
     const { buffer, limit } = feedRef.current;
     return fill(firstScreenSize && buffer.length < limit ? limit : limit + BATCH_SIZE, false);
   };
-  const retry = () => failure?.reset ? refresh() : fill(feedRef.current.limit, false);
+  const retry = useCallback(
+    () => (failure?.reset ? refresh() : fill(feedRef.current.limit, false)),
+    [failure?.reset, fill, refresh],
+  );
+
+  useFailureRecovery({
+    hasFailure: failure !== null,
+    busy,
+    onRecover: () => {
+      void retry();
+    },
+    enableDelayedRetry: true,
+  });
 
   const remove = (aids: ReadonlySet<string>) => {
     // Removing a server row can shift the first unseen item onto the last fetched page.

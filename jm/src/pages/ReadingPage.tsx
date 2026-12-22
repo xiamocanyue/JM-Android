@@ -23,6 +23,7 @@ import {
   setKeepScreenOn,
   setVolumeKeyPaging,
 } from "../platform/shell";
+import { useFailureRecovery } from "../platform/networkRecovery";
 import ReadingPageMenu from "./ReadingPageMenu";
 import ReadingPullContainer from "./ReadingPullContainer";
 import { getAppliedTheme, subscribeTheme } from "../settings/theme";
@@ -76,6 +77,7 @@ type ReadingSchedulerProps = {
   currentPage: number;
   focusPageRef: Ref<number>;
   jumpPumpRef: Ref<(() => void) | null>;
+  recoverRampRef: Ref<(() => void) | null>;
   visibleStart: number;
   visibleEnd: number;
   images: ReadImage[];
@@ -347,11 +349,20 @@ const ReadingScheduler = memo(function ReadingScheduler(props: ReadingSchedulerP
   useLayoutEffect(() => {
     pumpFnRef.current = pump;
     props.jumpPumpRef.current = () => pump(true);
+    props.recoverRampRef.current = () => {
+      const configuredMax = clampRampLimit();
+      const target = Math.min(configuredMax, 2);
+      if (rampLimitRef.current < target) {
+        rampLimitRef.current = target;
+        additiveCounterRef.current = 0;
+      }
+    };
     return () => {
       pumpFnRef.current = null;
       props.jumpPumpRef.current = null;
+      props.recoverRampRef.current = null;
     };
-  }, [props.jumpPumpRef, pump]);
+  }, [clampRampLimit, props.jumpPumpRef, props.recoverRampRef, pump]);
 
   useEffect(() => {
     schedulePump();
@@ -770,6 +781,7 @@ function useChapterLoad(params: {
   const [resolvedChapterId, setResolvedChapterId] = useState(params.chapterId);
   const [images, setImages] = useState<ReadImage[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [scrambleId, setScrambleId] = useState<number | null>(null);
   const [scrambleError, setScrambleError] = useState<string>("");
   const [segmentNums, setSegmentNums] = useState<number[] | null>(null);
@@ -780,6 +792,7 @@ function useChapterLoad(params: {
   const loadChapter = useCallback(async () => {
     const token = ++chapterLoadToken.current;
     setLoading(true);
+    setLoadFailed(false);
     setScrambleError("");
     try {
       const request = () => params.adapter.loadSegment({
@@ -799,6 +812,7 @@ function useChapterLoad(params: {
       setImages(result.images);
       setScrambleId(result.scrambleId);
       setSegmentNums(result.segmentNums);
+      setLoadFailed(!result.raw || result.images.length === 0);
     } catch (e) {
       if (token !== chapterLoadToken.current) return;
       const msg = e instanceof Error ? e.message : String(e);
@@ -807,6 +821,7 @@ function useChapterLoad(params: {
       setImages([]);
       setScrambleId(null);
       setSegmentNums(null);
+      setLoadFailed(true);
     } finally {
       if (token === chapterLoadToken.current) setLoading(false);
     }
@@ -815,6 +830,7 @@ function useChapterLoad(params: {
   useEffect(() => {
     setRaw(null);
     setImages([]);
+    setLoadFailed(false);
     setScrambleId(null);
     setScrambleError("");
     setSegmentNums(null);
@@ -857,7 +873,7 @@ function useChapterLoad(params: {
     };
   }, [images, params.adapter, params.aid, raw, resolvedChapterId, scrambleId, segmentNums]);
 
-  return { chapter: raw, images, loading, scrambleId, scrambleError, segmentNums, loadChapter };
+  return { chapter: raw, images, loading, loadFailed, scrambleId, scrambleError, segmentNums, loadChapter };
 }
 
 function useReadingWindow(params: {
@@ -1224,6 +1240,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
   const [currentPage, setCurrentPage] = useState(props.startPage ?? 1);
   const focusPageRef = useRef(currentPage);
   const jumpPumpRef = useRef<(() => void) | null>(null);
+  const recoverRampRef = useRef<(() => void) | null>(null);
 
   segmentConcurrencyRef.current = props.active
     ? Math.max(1, props.maxConcurrencyRef.current)
@@ -1237,7 +1254,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
     }),
     [chapterId, chapterTitle, props.chapterItem.name, props.chapterItem.sort],
   );
-  const { chapter, images, loading, scrambleId, scrambleError, segmentNums, loadChapter } =
+  const { chapter, images, loading, loadFailed, scrambleId, scrambleError, segmentNums, loadChapter } =
     useChapterLoad({
       aid: props.aid,
       chapterId,
@@ -1311,6 +1328,25 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
     setPumpToken((value) => value + 1);
   }, [errorCount]);
 
+  useFailureRecovery({
+    hasFailure: loadFailed || errorCount > 0,
+    busy: loading || (errorCount === 0 && inflightCount > 0),
+    onRecover: (kind) => {
+      if (props.leavingRef.current) return;
+      if (loadFailed) {
+        void loadChapter();
+        return;
+      }
+      if (errorCount > 0) {
+        if (kind === "network") {
+          recoverRampRef.current?.();
+        }
+        handleRetryAllErrors();
+      }
+    },
+    enableDelayedRetry: props.active,
+  });
+
   const handleActivePage = useCallback(
     (page: number, total: number) => {
       props.onActivity({ chapterId, chapterTitle, page, total });
@@ -1340,6 +1376,7 @@ const ReadingChapterSegment = memo(function ReadingChapterSegment(props: {
         currentPage={currentPage}
         focusPageRef={focusPageRef}
         jumpPumpRef={jumpPumpRef}
+        recoverRampRef={recoverRampRef}
         visibleStart={visibleWindow.start}
         visibleEnd={visibleWindow.end}
         images={images}

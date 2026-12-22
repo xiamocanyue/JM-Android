@@ -223,6 +223,13 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
     // ---- daily check-in (签到) -------------------------------------------------
     // 签到成功后会翻转成"已签到"，这样重新拉取 /daily 时的日历与状态才是真实的。
     let dailySignedNow = Boolean(payload.dailySignedToday);
+    let currentSocksProxy: string | null = null;
+    const normalizeProxy = (raw: unknown): string | null => {
+      if (typeof raw !== "string") return null;
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      return trimmed.replace(/^socks5:\/\//i, "socks5h://");
+    };
     const dailyCheckMessage =
       typeof payload.dailyCheckMessage === "string" && payload.dailyCheckMessage
         ? payload.dailyCheckMessage
@@ -457,7 +464,8 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
         }
         case "api_favorite_toggle":
         case "api_favorite_folder_add":
-        case "api_favorite_folder_move": {
+        case "api_favorite_folder_move":
+        case "api_comment_send": {
           return { code: 200 };
         }
         case "api_read_cache_list": {
@@ -531,12 +539,25 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
           return appVersion;
         }
         case "api_config_get": {
-          return { socksProxy: null };
+          return { apiBaseSelected: null, socksProxy: currentSocksProxy };
+        }
+        case "api_config_set_socks_proxy": {
+          const next = normalizeProxy(args?.proxy);
+          if (next === currentSocksProxy) return false;
+          currentSocksProxy = next;
+          return true;
+        }
+        case "api_proxy_check": {
+          return "代理连接成功（HTTP 200）";
+        }
+        case "api_network_reset": {
+          return null;
         }
         case "api_api_base_current": {
           return "https://a.example.com";
         }
-        case "api_api_base_list": {
+        case "api_api_base_list":
+        case "api_api_domain_fetch": {
           return ["https://a.example.com", "https://b.example.com"];
         }
         case "api_read_cache_stats": {
@@ -605,10 +626,6 @@ export async function installTauriMock(page: Page, options: MockOptions = {}) {
         case "api_session_clear":
         case "api_read_cache_refresh":
         case "api_read_cache_cleanup":
-        case "api_config_set_socks_proxy":
-        case "api_api_domain_fetch":
-        case "api_api_base_select":
-        case "api_api_base_latency":
         case "api_read_progress_export":
         case "api_read_progress_import":
         case "plugin:opener|open_url":

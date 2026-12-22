@@ -1,7 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { mutate } from "swr";
 import { isAccountSession, loadSession, type Session } from "./session";
-import { isAuthExpiredError, refreshSessionForRetry, retryAfterAuthRefresh } from "./errors";
+import {
+  isAuthExpiredError,
+  isRouteUnreachableError,
+  isSubmitUnknownError,
+  refreshSessionForRetry,
+  retryAfterAuthRefresh,
+} from "./errors";
 import { readJsonStorage, writeJsonStorage } from "../utils/storage";
 
 type Refresh = () => Promise<boolean>;
@@ -32,6 +38,8 @@ export function recordEvent(event: string) {
 export function failureReason(err: unknown) {
   const msg = String(err);
   if (isAuthExpiredError(err)) return "登录已过期";
+  if (isRouteUnreachableError(err)) return "网络连接失败";
+  if (isSubmitUnknownError(err)) return "签到结果未确认，请打开签到页核对";
   if (/timeout|timed out|超时/i.test(msg)) return "网络超时";
   if (/network|connect|offline|request failed|网络/i.test(msg)) return "网络连接失败";
   if (/凭据|密钥|账号已切换|信息不完整|签到结果未确认|签到活动/.test(msg)) return msg.replace(/^Error: /,"").slice(0,30);
@@ -111,9 +119,14 @@ async function submit(uid:string, key:string, refresh:Refresh, manual:boolean):P
         if (!attempt && await refreshSessionForRetry(previous,refresh)) continue;
         throw err;
       }
+      if (isRouteUnreachableError(err)) {
+        // Explicit pre-send connection failure across all routes: safe to retry later.
+        recordEvent("签到线路不可达，等待网络恢复");
+        throw err;
+      }
       recordEvent("签到提交后核对状态");
     }
-    // A lost POST response does not mean the server did not process it.
+    // A lost POST response / SUBMIT_UNKNOWN / unknown payload does not mean the server did not process it.
     uncertain.add(key);
     if (valid(previous,uid) && isSignedToday(await readDaily(uid,refresh))) {
       return {...already,already:false,message:"已核实今日签到"};

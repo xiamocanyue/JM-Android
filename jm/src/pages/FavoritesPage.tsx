@@ -6,7 +6,7 @@ import { useSearchParams } from "react-router-dom";
 import { CheckSquare, FolderInput, Loader2, RefreshCw, Share2, Square, Trash2 } from "lucide-react";
 
 import { loadSession, type Session } from "../auth/session";
-import { isAuthExpiredError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
+import { isAuthExpiredError, isSubmitUnknownError, requestErrorText, retryAfterAuthRefresh } from "../auth/errors";
 import { recordFavoriteIds, setFavoriteId } from "../cache/favoriteIds";
 import AlbumFeedFooter from "../components/AlbumFeedFooter";
 import AlbumFeedSkeleton from "../components/AlbumFeedSkeleton";
@@ -442,7 +442,14 @@ function FavoriteFolder(props: FavoritesProps & {
         showToast({ ok: true, text: "已取消收藏" });
       }
     } catch (e) {
-      showToast({ ok: false, text: requestErrorText(e) });
+      if (isSubmitUnknownError(e)) {
+        favoriteFeedRevision.current += 1;
+        setPendingDelete(null);
+        void refresh();
+        showToast({ ok: false, text: "操作结果未知，正在刷新核对收藏状态" });
+      } else {
+        showToast({ ok: false, text: requestErrorText(e) });
+      }
     } finally {
       setDialogBusy(false);
     }
@@ -527,6 +534,7 @@ function FavoriteFolder(props: FavoritesProps & {
     const failed = new Set<string>();
     const succeeded = new Set<string>();
     const failureDetails: string[] = [];
+    let needsReconcile = false;
     setBatchProgress({ done: 0, total: aids.length, failed: 0 });
     try {
       for (const [index, aid] of aids.entries()) {
@@ -541,16 +549,17 @@ function FavoriteFolder(props: FavoritesProps & {
             setBatchError(requestErrorText(e));
             return;
           }
+          if (isSubmitUnknownError(e)) needsReconcile = true;
           failed.add(aid);
           if (failureDetails.length < 3) {
-            failureDetails.push(`${aid}：${e instanceof Error ? e.message : String(e)}`);
+            failureDetails.push(`${aid}：${requestErrorText(e)}`);
           }
         }
         setBatchProgress({ done: index + 1, total: aids.length, failed: failed.size });
       }
       setSelected(failed);
-      if (failed.size < aids.length) {
-        if (removesItems) remove(new Set(aids.filter((aid) => !failed.has(aid))));
+      if (failed.size < aids.length || needsReconcile) {
+        if (removesItems && succeeded.size) remove(new Set(aids.filter((aid) => !failed.has(aid))));
         await refresh();
       }
       showToast({

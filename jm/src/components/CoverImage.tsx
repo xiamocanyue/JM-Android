@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ImageOff } from "lucide-react";
 
 import { isCachedAid, useCachedAlbums } from "../cache/cachedAlbums";
+import { useFailureRecovery } from "../platform/networkRecovery";
 
 type CoverImageProps = {
   src?: string;
@@ -118,6 +119,18 @@ function Cover(props: { source: string; alt?: string; className?: string }) {
   const [loaded, setLoaded] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const failed = attempt > RETRY_DELAYS.length;
+  const coverBusy = !failed && Boolean(source) && !url && nearViewport;
+
+  useFailureRecovery({
+    hasFailure: failed && Boolean(source) && !url,
+    busy: coverBusy,
+    onRecover: () => {
+      setAttempt(0);
+      setNearViewport(true);
+    },
+    // RETRY_DELAYS already bounds each load to three requests.
+    enableDelayedRetry: false,
+  });
 
   useLayoutEffect(() => {
     const img = imgRef.current;

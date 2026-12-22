@@ -26,6 +26,7 @@ import {
   type RecommendationResult, type RecommendedAlbum,
 } from "../recommend/favoriteRecommend";
 import { readStorage, writeStorage } from "../utils/storage";
+import { useFailureRecovery } from "../platform/networkRecovery";
 
 type RawRecord = Record<string, unknown>;
 
@@ -465,6 +466,15 @@ export default function HomePage({ session, onAuthExpired, onRequireLogin, onOpe
       shouldRetryOnError: false,
     },
   );
+
+  useFailureRecovery({
+    hasFailure: Boolean(error) && recommendationScope !== null && !isAuthExpiredError(error),
+    busy: isValidating,
+    onRecover: () => {
+      void mutateRecommendations();
+    },
+    enableDelayedRetry: true,
+  });
 
   const syncVersion = useSyncExternalStore(subscribeProgressSync, getProgressSyncVersion);
   const recommendedItems = useMemo(() => data?.items.length && recommendationScope
